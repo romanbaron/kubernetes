@@ -3557,14 +3557,16 @@ func TestPodTopoSignatures(t *testing.T) {
 		expectedSignature []fwk.SignFragment
 		scheduleable      bool
 		config            config.PodTopologySpreadArgs
+		matchLabelKeys    bool
 	}{
 		{
-			name: "pod w constraints",
+			name: "pod w DoNotSchedule constraints",
 			pod: &v1.Pod{
 				Spec: v1.PodSpec{
 					TopologySpreadConstraints: []v1.TopologySpreadConstraint{
 						{
-							TopologyKey: "test",
+							TopologyKey:       "test",
+							WhenUnsatisfiable: v1.DoNotSchedule,
 						},
 					},
 				},
@@ -3575,6 +3577,44 @@ func TestPodTopoSignatures(t *testing.T) {
 			scheduleable: false,
 		},
 		{
+			name: "pod w ScheduleAnyway and DoNotSchedule constraints",
+			pod: &v1.Pod{
+				Spec: v1.PodSpec{
+					TopologySpreadConstraints: []v1.TopologySpreadConstraint{
+						{TopologyKey: "zone", WhenUnsatisfiable: v1.ScheduleAnyway},
+						{TopologyKey: "test", WhenUnsatisfiable: v1.DoNotSchedule},
+					},
+				},
+			},
+			config: config.PodTopologySpreadArgs{
+				DefaultingType: "System",
+			},
+			scheduleable: false,
+		},
+		{
+			name: "pod w ScheduleAnyway constraints",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web", "hash": "h1"}},
+				Spec: v1.PodSpec{
+					TopologySpreadConstraints: []v1.TopologySpreadConstraint{
+						{TopologyKey: "zone", WhenUnsatisfiable: v1.ScheduleAnyway, MatchLabelKeys: []string{"hash", "missing"}},
+					},
+				},
+			},
+			config: config.PodTopologySpreadArgs{
+				DefaultingType: "System",
+			},
+			matchLabelKeys: true,
+			expectedSignature: []fwk.SignFragment{
+				{Key: topologySpreadConstraintsSignerName, Value: []v1.TopologySpreadConstraint{
+					{TopologyKey: "zone", WhenUnsatisfiable: v1.ScheduleAnyway, MatchLabelKeys: []string{"hash", "missing"}},
+				}},
+				{Key: matchLabelKeysValuesSignerName, Value: map[string]string{"hash": "h1"}},
+			},
+			scheduleable: true,
+		},
+		{
+			// Whether the defaults apply is decided by the batch check.
 			name: "pod no constraints but default",
 			pod: &v1.Pod{
 				Spec: v1.PodSpec{},
@@ -3582,7 +3622,7 @@ func TestPodTopoSignatures(t *testing.T) {
 			config: config.PodTopologySpreadArgs{
 				DefaultingType: "System",
 			},
-			scheduleable: false,
+			scheduleable: true,
 		},
 		{
 			name: "pod no constraints no default",
@@ -3607,6 +3647,7 @@ func TestPodTopoSignatures(t *testing.T) {
 			state := framework.NewCycleState()
 			pl := plugintesting.SetupPluginWithInformers(ctx, t, frameworkruntime.FactoryAdapter(feature.Features{}, New), &test.config, snapshot, nil)
 			p := pl.(*PodTopologySpread)
+			p.enableMatchLabelKeysInPodTopologySpread = test.matchLabelKeys
 			_, status := p.PreFilter(ctx, state, test.pod, []fwk.NodeInfo{})
 			if status.Code() == fwk.Error {
 				t.Fatalf("Expected success, got error")
@@ -3614,8 +3655,8 @@ func TestPodTopoSignatures(t *testing.T) {
 
 			signature, status := p.SignPod(ctx, test.pod)
 
-			if !status.IsSuccess() && test.scheduleable {
-				t.Fatalf("Expected success, got %v", status)
+			if status.IsSuccess() != test.scheduleable {
+				t.Fatalf("Expected signable=%v, got %v", test.scheduleable, status)
 			}
 
 			if diff := cmp.Diff(test.expectedSignature, signature); diff != "" {

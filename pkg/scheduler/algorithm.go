@@ -192,7 +192,7 @@ func (a *SchedulingAlgorithm) SchedulePod(ctx context.Context, schedFramework fr
 		}
 		node := bestNode.NodeInfo.Node().Name
 		if a.opportunisticBatchingEnabled(schedFramework) {
-			schedFramework.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, nil, a.cycleProvider())
+			schedFramework.StoreScheduleResults(ctx, pod, state, podInfo.PodSignature, nodeHint, node, nil, a.cycleProvider())
 		}
 		return ScheduleResult{
 			SuggestedHost:  node,
@@ -211,7 +211,7 @@ func (a *SchedulingAlgorithm) SchedulePod(ctx context.Context, schedFramework fr
 	trace.Step("Prioritizing done")
 
 	if a.opportunisticBatchingEnabled(schedFramework) {
-		schedFramework.StoreScheduleResults(ctx, podInfo.PodSignature, nodeHint, node, sortedPrioritizedNodes, a.cycleProvider())
+		schedFramework.StoreScheduleResults(ctx, pod, state, podInfo.PodSignature, nodeHint, node, sortedPrioritizedNodes, a.cycleProvider())
 	}
 
 	return ScheduleResult{

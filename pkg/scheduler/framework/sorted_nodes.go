@@ -19,6 +19,7 @@ package framework
 import (
 	"container/heap"
 	"fmt"
+	"slices"
 
 	fwk "k8s.io/kube-scheduler/framework"
 )
@@ -66,6 +67,15 @@ func (s *sortedNodeScores) UnorderedList() []fwk.NodePluginScores {
 	result := make([]fwk.NodePluginScores, len(s.nodes.scores))
 	copy(result, s.nodes.scores)
 	return result
+}
+
+// UnorderedRanks returns a copy of the ranks in the order of UnorderedList, or nil if the
+// nodes are not ranked.
+func (s *sortedNodeScores) UnorderedRanks() []int {
+	if s.nodes.ranks == nil {
+		return nil
+	}
+	return slices.Clone(s.nodes.ranks)
 }
 
 // nodeScoreHeap is a two-dimensional heap of fwk.NodePluginScores and optional per-node ranks.

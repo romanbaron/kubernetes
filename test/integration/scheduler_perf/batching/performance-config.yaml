@@ -72,6 +72,272 @@
       initNodes: 20000
       measurePods: 20000
 
+# HostPortConflictWithService Scenario
+# Same one-pod-per-node pressure as HostPortConflict, but under the default scheduler
+# configuration with zoned nodes and a Service selecting the pods, so the system-default
+# PodTopologySpread constraints apply (as for JobSet with its headless Service).
+- name: HostPortConflictWithService
+  defaultPodTemplatePath: ../templates/pod-hostport-80-with-label.yaml
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+    nodeTemplatePath: ../templates/node-default.yaml
+    labelNodePrepareStrategy:
+      labelKey: "topology.kubernetes.io/zone"
+      labelValues: ["moon-1", "moon-2", "moon-3"]
+  - opcode: createAny
+    namespace: service-ns
+    templatePath: ../templates/service.yaml
+  - opcode: createPods
+    namespace: service-ns
+    signatureBatchSizeParam: $measurePods
+    countParam: $measurePods
+    collectMetrics: true
+  workloads:
+  - name: 10Nodes_10Pods
+    labels: [integration-test, short]
+    params:
+      initNodes: 10
+      measurePods: 10
+  - name: 5000Nodes_5000Pods
+    labels: [performance]
+    params:
+      initNodes: 5000
+      measurePods: 5000
+  - name: 5000Nodes_5000Pods_OpportunisticBatchingDisabled
+    featureGates:
+      OpportunisticBatching: false
+    labels: [performance]
+    params:
+      initNodes: 5000
+      measurePods: 5000
+  - name: 20000Nodes_20000Pods
+    labels: [performance]
+    params:
+      initNodes: 20000
+      measurePods: 20000
+  - name: 20000Nodes_20000Pods_OpportunisticBatchingDisabled
+    featureGates:
+      OpportunisticBatching: false
+    labels: [performance]
+    params:
+      initNodes: 20000
+      measurePods: 20000
+
+# HostPortConflictWithServiceUniqueLabels Scenario
+# HostPortConflictWithService without signatureBatchSize: every pod gets its own "signature"
+# label, like an Indexed Job's index label (piece 3a of #144245).
+- name: HostPortConflictWithServiceUniqueLabels
+  defaultPodTemplatePath: ../templates/pod-hostport-80-with-label.yaml
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+    nodeTemplatePath: ../templates/node-default.yaml
+    labelNodePrepareStrategy:
+      labelKey: "topology.kubernetes.io/zone"
+      labelValues: ["moon-1", "moon-2", "moon-3"]
+  - opcode: createAny
+    namespace: service-ns
+    templatePath: ../templates/service.yaml
+  - opcode: createPods
+    namespace: service-ns
+    countParam: $measurePods
+    collectMetrics: true
+  workloads:
+  - name: 10Nodes_10Pods
+    labels: [integration-test, short]
+    params:
+      initNodes: 10
+      measurePods: 10
+  - name: 20000Nodes_20000Pods
+    labels: [performance]
+    params:
+      initNodes: 20000
+      measurePods: 20000
+  - name: 20000Nodes_20000Pods_OpportunisticBatchingDisabled
+    featureGates:
+      OpportunisticBatching: false
+    labels: [performance]
+    params:
+      initNodes: 20000
+      measurePods: 20000
+
+# HostPortConflictDefaultConfig Scenario
+# Like HostPortConflictWithService but with no Service: the default PodTopologySpread
+# constraints don't apply to the pods (pieces 1+2 of #144245).
+- name: HostPortConflictDefaultConfig
+  defaultPodTemplatePath: ../templates/pod-hostport-80-with-label.yaml
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+    nodeTemplatePath: ../templates/node-default.yaml
+    labelNodePrepareStrategy:
+      labelKey: "topology.kubernetes.io/zone"
+      labelValues: ["moon-1", "moon-2", "moon-3"]
+  - opcode: createPods
+    signatureBatchSizeParam: $measurePods
+    countParam: $measurePods
+    collectMetrics: true
+  workloads:
+  - name: 10Nodes_10Pods
+    labels: [integration-test, short]
+    params:
+      initNodes: 10
+      measurePods: 10
+  - name: 20000Nodes_20000Pods
+    labels: [performance]
+    params:
+      initNodes: 20000
+      measurePods: 20000
+  - name: 20000Nodes_20000Pods_OpportunisticBatchingDisabled
+    featureGates:
+      OpportunisticBatching: false
+    labels: [performance]
+    params:
+      initNodes: 20000
+      measurePods: 20000
+
+# SpreadSharedNodes Scenario
+# topology_spreading/DefaultTopologySpreading with one shared signature label: a Service
+# selects small pods that share nodes, so the previously chosen node stays feasible
+# (piece 4, A-feasible branch of #144245).
+- name: SpreadSharedNodes
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+    nodeTemplatePath: ../templates/node-default.yaml
+    labelNodePrepareStrategy:
+      labelKey: "topology.kubernetes.io/zone"
+      labelValues: ["moon-1", "moon-2", "moon-3"]
+  - opcode: createAny
+    namespace: service-ns
+    templatePath: ../templates/service.yaml
+  - opcode: createPods
+    countParam: $initPods
+    podTemplatePath: ../templates/pod-default.yaml
+  - opcode: createPods
+    namespace: service-ns
+    signatureBatchSizeParam: $measurePods
+    countParam: $measurePods
+    podTemplatePath: ../templates/pod-with-label.yaml
+    collectMetrics: true
+  workloads:
+  - name: 5Nodes
+    labels: [integration-test, short]
+    params:
+      initNodes: 5
+      initPods: 10
+      measurePods: 10
+  - name: 5000Nodes_10000Pods
+    labels: [performance]
+    params:
+      initNodes: 5000
+      initPods: 5000
+      measurePods: 10000
+  - name: 5000Nodes_10000Pods_OpportunisticBatchingDisabled
+    featureGates:
+      OpportunisticBatching: false
+    labels: [performance]
+    params:
+      initNodes: 5000
+      initPods: 5000
+      measurePods: 10000
+
+# HostPortConflictManyServices Scenario
+# Regression check for a per-pod cost of batching under the default configuration: the
+# PodTopologySpread batch check lists the Services in the pod's namespace for every pod (#144245).
+# Only one of the Services selects the pods.
+- name: HostPortConflictManyServices
+  defaultPodTemplatePath: ../templates/pod-hostport-80-with-label.yaml
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+    nodeTemplatePath: ../templates/node-default.yaml
+    labelNodePrepareStrategy:
+      labelKey: "topology.kubernetes.io/zone"
+      labelValues: ["moon-1", "moon-2", "moon-3"]
+  - opcode: createAny
+    namespace: service-ns
+    templatePath: ../templates/service.yaml
+  - opcode: createAny
+    namespace: service-ns
+    countParam: $otherServices
+    templatePath: ../templates/service-not-selecting.yaml
+  - opcode: createPods
+    namespace: service-ns
+    signatureBatchSizeParam: $measurePods
+    countParam: $measurePods
+    collectMetrics: true
+  workloads:
+  - name: 10Nodes_10Pods_10Services
+    labels: [integration-test, short]
+    params:
+      initNodes: 10
+      otherServices: 10
+      measurePods: 10
+  - name: 5000Nodes_5000Pods_1000Services
+    labels: [performance]
+    params:
+      initNodes: 5000
+      otherServices: 1000
+      measurePods: 5000
+  - name: 5000Nodes_5000Pods_1000Services_OpportunisticBatchingDisabled
+    featureGates:
+      OpportunisticBatching: false
+    labels: [performance]
+    params:
+      initNodes: 5000
+      otherServices: 1000
+      measurePods: 5000
+
+# ShortBatchesManyAffinityPods Scenario
+# Regression check for a per-batch cost of batching under the default configuration: the
+# InterPodAffinity batch check walks every existing pod with affinity terms when a batch starts
+# (#144245). The existing pods' terms use the "signature" label key, so the check compares its
+# value and a new batch starts every $batchSize pods.
+- name: ShortBatchesManyAffinityPods
+  defaultPodTemplatePath: ../templates/pod-hostport-80-with-label.yaml
+  workloadTemplate:
+  - opcode: createNodes
+    countParam: $initNodes
+    nodeTemplatePath: ../templates/node-default.yaml
+    labelNodePrepareStrategy:
+      labelKey: "topology.kubernetes.io/zone"
+      labelValues: ["moon-1", "moon-2", "moon-3"]
+  - opcode: createPods
+    namespace: affinity-ns
+    countParam: $affinityPods
+    podTemplatePath: ../templates/pod-preferred-anti-affinity-on-signature.yaml
+  - opcode: createPods
+    namespace: affinity-ns
+    signatureBatchSizeParam: $batchSize
+    countParam: $measurePods
+    collectMetrics: true
+  workloads:
+  - name: 10Nodes_10AffinityPods_10Pods
+    labels: [integration-test, short]
+    params:
+      initNodes: 10
+      affinityPods: 10
+      batchSize: 2
+      measurePods: 10
+  - name: 5000Nodes_5000AffinityPods_5000Pods
+    labels: [performance]
+    params:
+      initNodes: 5000
+      affinityPods: 5000
+      batchSize: 10
+      measurePods: 5000
+  - name: 5000Nodes_5000AffinityPods_5000Pods_OpportunisticBatchingDisabled
+    featureGates:
+      OpportunisticBatching: false
+    labels: [performance]
+    params:
+      initNodes: 5000
+      affinityPods: 5000
+      batchSize: 10
+      measurePods: 5000
+
 # ResourceSaturation Scenario
 # Simulates a common "bin-packing" scenario where pods fill up nodes based on CPU/Memory.
 # We use pods requesting 3 CPU on 4 CPU nodes, which forces a 1-pod-per-node placement (since 3+3 > 4).

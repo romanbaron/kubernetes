@@ -162,6 +162,9 @@ type SortedScoredNodes interface {
 	Ranked() bool
 	// UnorderedList returns all nodes in heap-internal order (not sorted by score).
 	UnorderedList() []fwk.NodePluginScores
+	// UnorderedRanks returns the rank of each node of UnorderedList, in the same order, or nil
+	// if the nodes are not ranked.
+	UnorderedRanks() []int
 }
 
 // NodeWithRank associates a NodeInfo with a non-negative integer rank.
@@ -445,8 +448,14 @@ type Framework interface {
 	// See git.k8s.io/enhancements/keps/sig-scheduling/5598-opportunistic-batching
 	GetNodeHint(ctx context.Context, pod *v1.Pod, signature fwk.PodSignature, state fwk.CycleState, cycleCount int64) string
 
+	// NewBatchChecks builds the cluster-dependent checks for a batch started by pod, from its cycle
+	// state after filtering and scoring. Any cache keyed by pod signatures must use them; see
+	// BatchChecks. It returns false if pod must not start a batch.
+	NewBatchChecks(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (*BatchChecks, bool)
+
 	// StoreScheduleResults stores the results after we have sorted and filtered nodes.
-	StoreScheduleResults(ctx context.Context, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes SortedScoredNodes, cycleCount int64)
+	// The pod and its cycle state are used to build cluster-dependent batch checks.
+	StoreScheduleResults(ctx context.Context, pod *v1.Pod, state fwk.CycleState, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes SortedScoredNodes, cycleCount int64)
 
 	// IsBatchingDisabled reports whether opportunistic batching is currently disabled on the framework.
 	IsBatchingDisabled() bool

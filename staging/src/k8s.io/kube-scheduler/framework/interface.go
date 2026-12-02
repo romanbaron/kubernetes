@@ -795,6 +795,12 @@ type PodSignature []byte
 // and the scheduler uses signatures to determine whether it can use a cached scheduling result, or needs to
 // recompute the prioritized nodes.
 //
+// A signature must be derived from the pod alone, because it is computed when the pod is queued and
+// cluster state can change before the pod is scheduled. A plugin whose answer to "would these two pods
+// be treated the same?" also depends on cluster state must refuse to sign such pods (in-tree plugins
+// use kube-scheduler's internal batch checks for this instead). The framework always adds the pod's
+// scheduler name and namespace to the signature, so plugins don't need to sign them.
+//
 // If an enabled plugin that does Scoring, Prescoring, Filtering or Prefiltering does not implement this interface we will turn off batching for all pods.
 type SignPlugin interface {
 	Plugin
