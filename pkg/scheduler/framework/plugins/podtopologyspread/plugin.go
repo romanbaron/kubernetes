@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/informers"
 	appslisters "k8s.io/client-go/listers/apps/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
@@ -86,20 +87,43 @@ func (pl *PodTopologySpread) Name() string {
 	return Name
 }
 
-// Pod topology spread is not localized to a pod and node, so we cannot
-// sign pods that have topology spread constraints, either explicit or
-// defaulted.
+// A placement only changes other nodes' scores under ScheduleAnyway constraints, which the batch
+// keeps up to date, while DoNotSchedule constraints can change other nodes' feasibility, so those
+// pods are not signable. Whether default constraints apply depends on Services and controllers in
+// the cluster, so that is decided by the batch check (see NewBatchCheck).
 func (pl *PodTopologySpread) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
-	if len(pod.Spec.TopologySpreadConstraints) > 0 {
-		return nil, fwk.NewStatus(fwk.Unschedulable, "pods with topology constraints are not signable")
+	if len(pod.Spec.TopologySpreadConstraints) == 0 {
+		return nil, nil
 	}
-
-	if len(pl.defaultConstraints) > 0 {
-		return nil, fwk.NewStatus(fwk.Unschedulable, "pods with default topology constraints are not signable")
+	var matchLabelKeys sets.Set[string]
+	for _, c := range pod.Spec.TopologySpreadConstraints {
+		if c.WhenUnsatisfiable != v1.ScheduleAnyway {
+			return nil, fwk.NewStatus(fwk.Unschedulable, "pods with DoNotSchedule topology constraints are not signable")
+		}
+		if pl.enableMatchLabelKeysInPodTopologySpread {
+			if matchLabelKeys == nil {
+				matchLabelKeys = sets.New[string]()
+			}
+			matchLabelKeys.Insert(c.MatchLabelKeys...)
+		}
 	}
-
-	return nil, nil
+	// The selector is built from the pod's labels on matchLabelKeys.
+	matchLabelValues := map[string]string{}
+	for k := range matchLabelKeys {
+		if v, ok := pod.Labels[k]; ok {
+			matchLabelValues[k] = v
+		}
+	}
+	return []fwk.SignFragment{
+		{Key: topologySpreadConstraintsSignerName, Value: pod.Spec.TopologySpreadConstraints},
+		{Key: matchLabelKeysValuesSignerName, Value: matchLabelValues},
+	}, nil
 }
+
+const (
+	topologySpreadConstraintsSignerName = "v1.Pod.Spec.TopologySpreadConstraints"
+	matchLabelKeysValuesSignerName      = "PodTopologySpread.MatchLabelKeysValues"
+)
 
 // New initializes a new plugin and returns it.
 func New(_ context.Context, plArgs runtime.Object, h fwk.Handle, fts feature.Features) (fwk.Plugin, error) {

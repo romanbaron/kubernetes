@@ -77,6 +77,7 @@ type frameworkImpl struct {
 	postBindPlugins           []fwk.PostBindPlugin
 	permitPlugins             []fwk.PermitPlugin
 	batchablePlugins          []fwk.SignPlugin
+	batchCheckPlugins         []framework.BatchCompatibilityPlugin
 	podGroupPostFilterPlugins []fwk.PodGroupPostFilterPlugin
 	rankNodesPlugins          []framework.RankNodesPlugin
 	nominationExtensions      []framework.NominationExtensions
@@ -1002,6 +1003,9 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 			if _, implements := pl.(fwk.SignPlugin); implements {
 				f.batchablePlugins = append(f.batchablePlugins, pl.(fwk.SignPlugin))
 				plugins[pl.Name()] = pl.(fwk.SignPlugin)
+				if cp, ok := pl.(framework.BatchCompatibilityPlugin); ok {
+					f.batchCheckPlugins = append(f.batchCheckPlugins, cp)
+				}
 			} else {
 				unsupportedPlugins.Insert(pl.Name())
 				f.enableSignatures = false
@@ -1016,7 +1020,8 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 }
 
 // SignPod returns a signature for a given pod. Any two pods with the same signature should get
-// the same feasibility and scoring for the same set of nodes in the same state. If one or more plugins
+// the same feasibility and scoring for the same set of nodes in the same state, provided they also
+// pass the batch checks of every BatchCompatibilityPlugin. If one or more plugins
 // is unable to construct a signature for the pod, the result will be nil, which means
 // there is no way to compare this pod against others, and will turn off a number of optimizations
 // for this pod.
@@ -1033,8 +1038,11 @@ func (f *frameworkImpl) SignPod(ctx context.Context, pod *v1.Pod) fwk.PodSignatu
 		return nil
 	}
 
+	// The namespace is part of every signature: PVC claim names resolve per namespace, and which
+	// Services and affinity terms apply to a pod depends on it. Plugins don't have to sign it.
 	sig := map[string]any{
 		fwk.SchedulerNameSignerName: pod.Spec.SchedulerName,
+		fwk.NamespaceSignerName:     pod.Namespace,
 	}
 
 	for _, plugin := range f.batchablePlugins {
@@ -1550,6 +1558,19 @@ func (f *frameworkImpl) RunPreScorePlugins(
 	pod *v1.Pod,
 	nodes []fwk.NodeInfo,
 ) (status *fwk.Status) {
+	return f.RunPreScorePluginsExcept(ctx, state, pod, nodes, nil)
+}
+
+// RunPreScorePluginsExcept runs PreScore for every plugin not in except. The excepted plugins
+// are expected to have their PreScore state written into state by the caller, so they are not
+// marked as skipped for Score.
+func (f *frameworkImpl) RunPreScorePluginsExcept(
+	ctx context.Context,
+	state fwk.CycleState,
+	pod *v1.Pod,
+	nodes []fwk.NodeInfo,
+	except sets.Set[string],
+) (status *fwk.Status) {
 	startTime := time.Now()
 	skipPlugins := sets.New[string]()
 	defer func() {
@@ -1562,6 +1583,9 @@ func (f *frameworkImpl) RunPreScorePlugins(
 		logger = klog.LoggerWithName(logger, "PreScore")
 	}
 	for _, pl := range pluginsForPod(f, pod, f.preScorePlugins, f.resizePreScorePlugins) {
+		if except.Has(pl.Name()) {
+			continue
+		}
 		ctx := ctx
 		if verboseLogs {
 			logger := klog.LoggerWithName(logger, pl.Name())
@@ -1752,15 +1776,11 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, state fwk.CycleStat
 		nodePluginScores := make([]fwk.PluginScore, len(plugins))
 		var totalScore int64
 		for i, pl := range plugins {
-			score := nodeScoreLists[i][index].Score
-
-			if score > fwk.MaxScore || score < fwk.MinScore {
-				err := fmt.Errorf("plugin %q returns an invalid score %v, it should in the range of [%v, %v] after normalizing",
-					pl.Name(), score, fwk.MinScore, fwk.MaxScore)
+			weightedScore, err := weightNormalizedScore(pl.Name(), nodeScoreLists[i][index].Score, weights[i])
+			if err != nil {
 				errCh.SendWithCancel(err, cancel)
 				return
 			}
-			weightedScore := score * int64(weights[i])
 			nodePluginScores[i] = fwk.PluginScore{Name: pl.Name(), Score: weightedScore}
 			totalScore += weightedScore
 		}
@@ -1772,6 +1792,15 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, state fwk.CycleStat
 	}
 
 	return nil
+}
+
+// weightNormalizedScore checks that a normalized score is in range and applies the plugin's weight.
+func weightNormalizedScore(plugin string, score int64, weight int) (int64, error) {
+	if score > fwk.MaxScore || score < fwk.MinScore {
+		return 0, fmt.Errorf("plugin %q returns an invalid score %v, it should in the range of [%v, %v] after normalizing",
+			plugin, score, fwk.MinScore, fwk.MaxScore)
+	}
+	return score * int64(weight), nil
 }
 
 // nonSkippedScorePlugins returns score plugins that have not been marked for skipping in the cycle state.
@@ -1949,8 +1978,101 @@ func (f *frameworkImpl) GetNodeHint(ctx context.Context, pod *v1.Pod, signature 
 	return f.batch.GetNodeHint(ctx, pod, signature, state, cycleCount)
 }
 
-func (f *frameworkImpl) StoreScheduleResults(ctx context.Context, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes framework.SortedScoredNodes, cycleCount int64) {
-	f.batch.StoreScheduleResults(ctx, signature, hintedNode, chosenNode, otherNodes, cycleCount)
+func (f *frameworkImpl) StoreScheduleResults(ctx context.Context, pod *v1.Pod, state fwk.CycleState, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes framework.SortedScoredNodes, cycleCount int64) {
+	f.batch.StoreScheduleResults(ctx, pod, state, signature, hintedNode, chosenNode, otherNodes, cycleCount)
+}
+
+func (f *frameworkImpl) NewBatchChecks(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (*framework.BatchChecks, bool) {
+	return framework.NewBatchChecks(ctx, f.batchCheckPlugins, state, pod)
+}
+
+// RescorePluginRawScores re-runs one score plugin on the given nodes and replaces that plugin's
+// raw score in scores. nodes[i] must correspond to scores[i].
+func (f *frameworkImpl) RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status {
+	pl, err := f.scorePluginByName(pod, pluginName)
+	if err != nil {
+		return fwk.AsStatus(err)
+	}
+	if len(nodes) != len(scores) {
+		return fwk.AsStatus(fmt.Errorf("got %d nodes for %d scores", len(nodes), len(scores)))
+	}
+	for i, ni := range nodes {
+		s, status := f.runScorePlugin(ctx, pl, state, pod, ni)
+		if !status.IsSuccess() {
+			return fwk.AsStatus(fmt.Errorf("plugin %q failed with: %w", pluginName, status.AsError()))
+		}
+		if !setScore(scores[i].RawScores, pluginName, s) {
+			return fwk.AsStatus(fmt.Errorf("node %q has no cached raw score for plugin %q", scores[i].Name, pluginName))
+		}
+	}
+	return nil
+}
+
+// NormalizePluginScores normalizes and weights one plugin's raw scores across scores, and
+// recomputes the totals from that plugin's new score and every other plugin's cached normalized
+// score. Use it when the other plugins' PreScore state isn't available for a full NormalizeScores.
+func (f *frameworkImpl) NormalizePluginScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, scores []fwk.NodePluginScores) *fwk.Status {
+	pl, err := f.scorePluginByName(pod, pluginName)
+	if err != nil {
+		return fwk.AsStatus(err)
+	}
+	nodeScores := make(fwk.NodeScoreList, len(scores))
+	for i := range scores {
+		raw, ok := getScore(scores[i].RawScores, pluginName)
+		if !ok {
+			return fwk.AsStatus(fmt.Errorf("node %q has no cached raw score for plugin %q", scores[i].Name, pluginName))
+		}
+		nodeScores[i] = fwk.NodeScore{Name: scores[i].Name, Score: raw}
+	}
+	if pl.ScoreExtensions() != nil {
+		if status := f.runScoreExtension(ctx, pl, state, pod, nodeScores); !status.IsSuccess() {
+			return fwk.AsStatus(fmt.Errorf("running Normalize on plugin %q: %w", pluginName, status.AsError()))
+		}
+	}
+	weight := f.scorePluginWeight[pluginName]
+	for i := range scores {
+		weighted, err := weightNormalizedScore(pluginName, nodeScores[i].Score, weight)
+		if err != nil {
+			return fwk.AsStatus(err)
+		}
+		if !setScore(scores[i].Scores, pluginName, weighted) {
+			return fwk.AsStatus(fmt.Errorf("node %q has no cached score for plugin %q", scores[i].Name, pluginName))
+		}
+		var total int64
+		for _, s := range scores[i].Scores {
+			total += s.Score
+		}
+		scores[i].TotalScore = total
+	}
+	return nil
+}
+
+func (f *frameworkImpl) scorePluginByName(pod *v1.Pod, name string) (fwk.ScorePlugin, error) {
+	for _, p := range pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins) {
+		if p.Name() == name {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("score plugin %q not found", name)
+}
+
+func setScore(list []fwk.PluginScore, name string, score int64) bool {
+	for i := range list {
+		if list[i].Name == name {
+			list[i].Score = score
+			return true
+		}
+	}
+	return false
+}
+
+func getScore(list []fwk.PluginScore, name string) (int64, bool) {
+	for _, s := range list {
+		if s.Name == name {
+			return s.Score, true
+		}
+	}
+	return 0, false
 }
 
 func (f *frameworkImpl) IsBatchingDisabled() bool {

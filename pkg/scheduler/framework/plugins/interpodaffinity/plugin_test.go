@@ -665,18 +665,13 @@ func TestPodAffinitySignature(t *testing.T) {
 		config            config.InterPodAffinityArgs
 	}{
 		{
+			// Labels are compared by the batch check on relevant keys only.
 			name: "no affinity, default settings",
 			pod: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"foo": "bar"},
 				},
 				Spec: v1.PodSpec{},
-			},
-			expectedSignature: []fwk.SignFragment{
-				{
-					Key:   fwk.LabelsSignerName,
-					Value: map[string]string{"foo": "bar"},
-				},
 			},
 			schedulable: true,
 		},

@@ -66,17 +66,9 @@ func (pl *InterPodAffinity) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.Sig
 		return nil, fwk.NewStatus(fwk.Unschedulable, "pods with InterPodAffinity are not signable")
 	}
 
-	// If this option is set then we only consider affinity between pods that have affinity configured,
-	// so we can ignore the pods labels if it doesn't have rules set.
-	// Otherwise we need to include the pod's labels to ensure we catch affinity between the pod
-	// and other pods which may have affinity rules set.
-	if pl.args.IgnorePreferredTermsOfExistingPods {
-		return nil, nil
-	}
-
-	return []fwk.SignFragment{
-		{Key: fwk.LabelsSignerName, Value: pod.Labels},
-	}, nil
+	// Labels are not signed. Which label keys existing pods' terms look at is cluster state, so
+	// the batch check (see NewBatchCheck) compares the pod's labels on those keys only.
+	return nil, nil
 }
 
 // EventsToRegister returns the possible events that may make a failed Pod

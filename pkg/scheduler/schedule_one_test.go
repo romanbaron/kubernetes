@@ -2264,7 +2264,7 @@ func TestSignatures(t *testing.T) {
 	}{
 		{
 			name:              "no plugins",
-			expectedSignature: []byte(`{"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "single filter",
@@ -2276,7 +2276,7 @@ func TestSignatures(t *testing.T) {
 					pluginType: "filter",
 				},
 			},
-			expectedSignature: []byte(`{"test":16,"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"test":16,"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "single prefilter",
@@ -2288,7 +2288,7 @@ func TestSignatures(t *testing.T) {
 					pluginType: "prefilter",
 				},
 			},
-			expectedSignature: []byte(`{"test":16,"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"test":16,"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "single score",
@@ -2300,7 +2300,7 @@ func TestSignatures(t *testing.T) {
 					pluginType: "score",
 				},
 			},
-			expectedSignature: []byte(`{"test":16,"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"test":16,"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "single prescore",
@@ -2312,7 +2312,7 @@ func TestSignatures(t *testing.T) {
 					pluginType: "prescore",
 				},
 			},
-			expectedSignature: []byte(`{"test":16,"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"test":16,"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "two plugins",
@@ -2330,7 +2330,7 @@ func TestSignatures(t *testing.T) {
 					pluginType: "score",
 				},
 			},
-			expectedSignature: []byte(`{"test":16,"test2":17,"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"test":16,"test2":17,"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "plugin with multiple fragments",
@@ -2342,7 +2342,7 @@ func TestSignatures(t *testing.T) {
 					pluginType: "filter",
 				},
 			},
-			expectedSignature: []byte(`{"test":16,"test2":17,"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"test":16,"test2":17,"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "overlapping fragments",
@@ -2360,7 +2360,7 @@ func TestSignatures(t *testing.T) {
 					pluginType: "score",
 				},
 			},
-			expectedSignature: []byte(`{"test":16,"v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
+			expectedSignature: []byte(`{"test":16,"v1.Pod.Namespace":"ns1","v1.Pod.Spec.SchedulerName":"test-scheduler"}`),
 		},
 		{
 			name: "unsignable plugin",
@@ -2418,9 +2418,18 @@ func TestSignatures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			signature := schedFramework.SignPod(ctx, podWithID("foo", ""))
+			pod := podWithID("foo", "")
+			pod.Namespace = "ns1"
+			signature := schedFramework.SignPod(ctx, pod)
 			if !bytes.Equal(signature, item.expectedSignature) {
 				t.Fatal(fmt.Errorf("Test %s got signature %s, expected %s", item.name, signature, item.expectedSignature))
+			}
+			if signature != nil {
+				// Names in the pod spec resolve per namespace, so the same pod elsewhere must not share a batch.
+				pod.Namespace = "ns2"
+				if bytes.Equal(schedFramework.SignPod(ctx, pod), signature) {
+					t.Errorf("Test %s: pods in different namespaces got the same signature %s", item.name, signature)
+				}
 			}
 		})
 	}
