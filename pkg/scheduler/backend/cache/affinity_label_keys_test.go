@@ -37,8 +37,9 @@ import (
 var affinityTestNamespaces = []string{"ns1", "ns2", "ns3"}
 
 // walkAffinityLabelKeys is the reference the index is checked against: it collects the keys
-// without an index, from the parsed terms of the pods on nodes with affinity pods.
-func walkAffinityLabelKeys(s *Snapshot, namespace string) sets.Set[string] {
+// without an index, from the parsed terms of the pods on nodes with affinity pods. With
+// requiredAntiAffinityOnly, only the keys of required anti-affinity terms are collected.
+func walkAffinityLabelKeys(s *Snapshot, namespace string, requiredAntiAffinityOnly bool) sets.Set[string] {
 	keys := sets.New[string]()
 	add := func(t fwk.AffinityTerm) {
 		if !t.Namespaces.Has(namespace) && labels.MatchesNothing(t.NamespaceSelector) {
@@ -51,10 +52,13 @@ func walkAffinityLabelKeys(s *Snapshot, namespace string) sets.Set[string] {
 	}
 	for _, n := range s.havePodsWithAffinityNodeInfoList {
 		for _, p := range n.GetPodsWithAffinity() {
-			for _, t := range p.GetRequiredAffinityTerms() {
+			for _, t := range p.GetRequiredAntiAffinityTerms() {
 				add(t)
 			}
-			for _, t := range p.GetRequiredAntiAffinityTerms() {
+			if requiredAntiAffinityOnly {
+				continue
+			}
+			for _, t := range p.GetRequiredAffinityTerms() {
 				add(t)
 			}
 			for _, t := range p.GetPreferredAffinityTerms() {
@@ -71,10 +75,15 @@ func walkAffinityLabelKeys(s *Snapshot, namespace string) sets.Set[string] {
 func checkAffinityLabelKeys(t *testing.T, s *Snapshot, step string) {
 	t.Helper()
 	for _, ns := range affinityTestNamespaces {
-		want := walkAffinityLabelKeys(s, ns)
+		want := walkAffinityLabelKeys(s, ns, false)
 		got := s.AffinityLabelKeys(ns)
 		if diff := cmp.Diff(sets.List(want), sets.List(got)); diff != "" {
 			t.Fatalf("%s: keys for namespace %s differ from the walk (-walk +index):\n%s", step, ns, diff)
+		}
+		want = walkAffinityLabelKeys(s, ns, true)
+		got = s.RequiredAntiAffinityLabelKeys(ns)
+		if diff := cmp.Diff(sets.List(want), sets.List(got)); diff != "" {
+			t.Fatalf("%s: required anti-affinity keys for namespace %s differ from the walk (-walk +index):\n%s", step, ns, diff)
 		}
 	}
 }
@@ -287,5 +296,197 @@ func TestAffinityLabelKeysMutations(t *testing.T) {
 		if diff := cmp.Diff(before[ns], sets.List(snapshot.AffinityLabelKeys(ns))); diff != "" {
 			t.Errorf("keys for namespace %s not restored by EndMutations (-before +after):\n%s", ns, diff)
 		}
+	}
+}
+
+// TestAffinityLabelKeysAfterRolledBackAssume checks that a pod assumed during a mutation session
+// is not forgotten again by the next UpdateSnapshot: EndMutations already rolled it back, and
+// uncounting it then would drop a key that a pod in the restored snapshot still selects on.
+func TestAffinityLabelKeysAfterRolledBackAssume(t *testing.T) {
+	logger, ctx := ktesting.NewTestContext(t)
+	cache := newCache(ctx, time.Second, nil, false, false)
+	cache.AddNode(logger, st.MakeNode().Name("n1").Obj())
+	withAntiAffinity := func(name string) *v1.Pod {
+		p := st.MakePod().Namespace("ns1").Name(name).UID(name).Node("n1").Obj()
+		p.Spec.Affinity = &v1.Affinity{PodAntiAffinity: &v1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"shared": "v"}},
+				TopologyKey:   "zone",
+			}},
+		}}
+		return p
+	}
+	if err := cache.AddPod(logger, withAntiAffinity("live")); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := NewEmptySnapshot()
+	if err := cache.UpdateSnapshot(logger, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	checkAffinityLabelKeys(t, snapshot, "before the mutation session")
+
+	if err := snapshot.StartMutations(); err != nil {
+		t.Fatal(err)
+	}
+	pi, err := framework.NewPodInfo(withAntiAffinity("rolled-back"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.AssumePod(pi); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.EndMutations(); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.assumedPodStates) != 0 || len(snapshot.assumedPodKeys) != 0 {
+		t.Errorf("EndMutations left the rolled-back pod assumed: %d states, keys %v", len(snapshot.assumedPodStates), snapshot.assumedPodKeys)
+	}
+	checkAffinityLabelKeys(t, snapshot, "after EndMutations")
+
+	if err := cache.UpdateSnapshot(logger, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	checkAffinityLabelKeys(t, snapshot, "after UpdateSnapshot")
+	for _, keys := range []sets.Set[string]{snapshot.AffinityLabelKeys("ns1"), snapshot.RequiredAntiAffinityLabelKeys("ns1")} {
+		if !keys.Has("shared") {
+			t.Errorf("the live pod's key was dropped: got %v", sets.List(keys))
+		}
+	}
+}
+
+// TestForgetPodKeepsKeysOfPodNotHeld checks that ForgetPod uncounts a pod's keys only after its
+// node held the pod, so a failed ForgetPod doesn't drop keys shared with other pods.
+func TestForgetPodKeepsKeysOfPodNotHeld(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	withAntiAffinity := func(name string) *v1.Pod {
+		p := st.MakePod().Namespace("ns1").Name(name).UID(name).Node("n1").Obj()
+		p.Spec.Affinity = &v1.Affinity{PodAntiAffinity: &v1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"shared": "v"}},
+				TopologyKey:   "zone",
+			}},
+		}}
+		return p
+	}
+	snapshot := NewSnapshot([]*v1.Pod{withAntiAffinity("live")}, []*v1.Node{st.MakeNode().Name("n1").Obj()})
+	// A state recorded for a pod the node doesn't hold, as EndMutations used to leave behind.
+	ghost := withAntiAffinity("ghost")
+	key, err := framework.GetPodKey(ghost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.assumedPodStates[key] = &assumedPodState{pod: ghost}
+	snapshot.assumedPodKeys = append(snapshot.assumedPodKeys, key)
+
+	if err := snapshot.ForgetPod(logger, ghost); err == nil {
+		t.Fatal("ForgetPod of a pod the node doesn't hold succeeded")
+	}
+	if keys := snapshot.AffinityLabelKeys("ns1"); !keys.Has("shared") {
+		t.Errorf("the live pod's key was dropped: got %v", sets.List(keys))
+	}
+	// The failed ForgetPod must keep the bookkeeping for a retry or the next UpdateSnapshot.
+	if _, ok := snapshot.assumedPodStates[key]; !ok {
+		t.Error("the assumed state was dropped")
+	}
+	if n := len(snapshot.assumedPodKeys); n == 0 || snapshot.assumedPodKeys[n-1] != key {
+		t.Errorf("the assumed key was popped: got %v", snapshot.assumedPodKeys)
+	}
+}
+
+// TestForgetAffinityPodOnPlaceholderAfterStartMutations checks that forgetting, during a mutation
+// session, an affinity-bearing pod assumed before it on a placeholder NodeInfo (no Node) doesn't
+// panic. StartMutations rebuilds the affinity lists from nodeInfoList only, so the placeholder is
+// not at their end and the revert reports an error that must not dereference the missing Node.
+func TestForgetAffinityPodOnPlaceholderAfterStartMutations(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
+	snapshot := NewSnapshot(nil, []*v1.Node{st.MakeNode().Name("n1").Obj()})
+	pod := st.MakePod().Namespace("ns1").Name("p").UID("p").Node("placeholder").Obj()
+	pod.Spec.Affinity = &v1.Affinity{PodAntiAffinity: &v1.PodAntiAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{{
+			LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"k": "v"}},
+			TopologyKey:   "zone",
+		}},
+	}}
+	podInfo, err := framework.NewPodInfo(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.AssumePod(podInfo); err != nil {
+		t.Fatal(err)
+	}
+	if n := snapshot.nodeInfoMap["placeholder"]; n == nil || n.Node() != nil {
+		t.Fatalf("expected a placeholder NodeInfo without a Node, got %v", n)
+	}
+	if err := snapshot.StartMutations(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := snapshot.ForgetPod(logger, pod); err != nil {
+		t.Fatalf("ForgetPod: %v", err)
+	}
+	if _, ok := snapshot.nodeInfoMap["placeholder"]; ok {
+		t.Error("the emptied placeholder NodeInfo was not removed")
+	}
+	if len(snapshot.havePodsWithAffinityNodeInfoList) != 0 || len(snapshot.havePodsWithRequiredAntiAffinityNodeInfoList) != 0 {
+		t.Errorf("affinity lists changed: %d with affinity, %d with required anti-affinity",
+			len(snapshot.havePodsWithAffinityNodeInfoList), len(snapshot.havePodsWithRequiredAntiAffinityNodeInfoList))
+	}
+	if keys := snapshot.AffinityLabelKeys("ns1"); keys.Len() != 0 {
+		t.Errorf("the forgotten pod's keys are still counted: %v", sets.List(keys))
+	}
+	if err := snapshot.EndMutations(); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.assumedPodStates) != 1 || len(snapshot.assumedPodKeys) != 1 {
+		t.Errorf("EndMutations did not restore the pod assumed before the session: %d states, keys %v", len(snapshot.assumedPodStates), snapshot.assumedPodKeys)
+	}
+}
+
+// TestForgetPodWithoutNodeKeepsAssumedState checks that ForgetPod fails, rather than panics or
+// succeeds, and keeps the assumed state when the pod's NodeInfo is missing or doesn't hold it.
+func TestForgetPodWithoutNodeKeepsAssumedState(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(s *Snapshot)
+	}{
+		{
+			name:  "node entry missing",
+			setup: func(s *Snapshot) { delete(s.nodeInfoMap, "n1") },
+		},
+		{
+			// A NodeInfo without a Node, as AssumePod creates for an unknown node, that doesn't
+			// hold the pod.
+			name:  "placeholder NodeInfo without the pod",
+			setup: func(s *Snapshot) { s.nodeInfoMap["n1"] = framework.NewNodeInfo() },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			snapshot := NewSnapshot(nil, nil)
+			pod := st.MakePod().Namespace("ns1").Name("p").UID("p").Node("n1").Obj()
+			podInfo, err := framework.NewPodInfo(pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := snapshot.AssumePod(podInfo); err != nil {
+				t.Fatal(err)
+			}
+			key, err := framework.GetPodKey(pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.setup(snapshot)
+
+			if err := snapshot.ForgetPod(logger, pod); err == nil {
+				t.Fatal("ForgetPod succeeded")
+			}
+			if _, ok := snapshot.assumedPodStates[key]; !ok {
+				t.Error("the assumed state was dropped")
+			}
+			if n := len(snapshot.assumedPodKeys); n == 0 || snapshot.assumedPodKeys[n-1] != key {
+				t.Errorf("the assumed key was popped: got %v", snapshot.assumedPodKeys)
+			}
+		})
 	}
 }

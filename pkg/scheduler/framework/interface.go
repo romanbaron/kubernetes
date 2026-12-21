@@ -448,16 +448,18 @@ type Framework interface {
 	// See git.k8s.io/enhancements/keps/sig-scheduling/5598-opportunistic-batching
 	GetNodeHint(ctx context.Context, pod *v1.Pod, signature fwk.PodSignature, state fwk.CycleState, cycleCount int64) string
 
-	// SignClusterState returns the pod's cluster-state signature: the cluster facts, read now, that
+	// SignPodWithClusterState returns the pod's cluster-state signature: the cluster facts, read now, that
 	// decide how plugins treat the pod. Two pods are interchangeable only if both their pod
 	// signatures and their cluster-state signatures, computed against the same cluster state, are
 	// equal; any cache keyed by pod signatures must compare both. It returns nil if the pod can't
-	// be signed. See ClusterStateSignPlugin.
-	SignClusterState(ctx context.Context, pod *v1.Pod) fwk.PodSignature
+	// be signed. It also returns the fragments the signature was built from. See
+	// ClusterStateSignPlugin.
+	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, ClusterStateFragments)
 
 	// NewBatchPreScoreExtensions builds the PreScore extensions for a batch started by pod, from
-	// its cycle state after filtering and scoring. It returns false if pod must not start a batch.
-	NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod) ([]NamedPreScoreExtension, bool)
+	// its cycle state after filtering and scoring and the cluster-state fragments signed for it,
+	// which the batch is keyed by. It returns false if pod must not start a batch.
+	NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed ClusterStateFragments) ([]NamedPreScoreExtension, bool)
 
 	// StoreScheduleResults stores the results after we have sorted and filtered nodes.
 	// The pod and its cycle state are used to sign its cluster state and build PreScore extensions.

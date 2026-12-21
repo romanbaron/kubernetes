@@ -90,10 +90,15 @@ func (pl *PodTopologySpread) Name() string {
 // A placement only changes other nodes' scores under ScheduleAnyway constraints, which the batch
 // keeps up to date, while DoNotSchedule constraints can change other nodes' feasibility, so those
 // pods are not signable. Whether default constraints apply depends on Services and controllers in
-// the cluster, so that is in the cluster-state signature (see SignClusterState).
+// the cluster, so that is in the cluster-state signature (see SignPodWithClusterState).
+//
+// Which nodes' pods are counted depends on the pod's node affinity and tolerations under the
+// constraints' node inclusion policies, so those are signed here too rather than relying on the
+// NodeAffinity and TaintToleration plugins being enabled. The fragments are the ones those
+// plugins sign, which the framework deduplicates.
 func (pl *PodTopologySpread) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	if len(pod.Spec.TopologySpreadConstraints) == 0 {
-		return nil, nil
+		return pl.signNodeInclusion(pod, pl.defaultConstraints)
 	}
 	var matchLabelKeys sets.Set[string]
 	for _, c := range pod.Spec.TopologySpreadConstraints {
@@ -114,10 +119,49 @@ func (pl *PodTopologySpread) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.Si
 			matchLabelValues[k] = v
 		}
 	}
-	return []fwk.SignFragment{
+	nodeInclusion, status := pl.signNodeInclusion(pod, pod.Spec.TopologySpreadConstraints)
+	if !status.IsSuccess() {
+		return nil, status
+	}
+	return append([]fwk.SignFragment{
 		{Key: topologySpreadConstraintsSignerName, Value: pod.Spec.TopologySpreadConstraints},
 		{Key: matchLabelKeysValuesSignerName, Value: matchLabelValues},
-	}, nil
+	}, nodeInclusion...), nil
+}
+
+// signNodeInclusion signs the pod's node affinity and node selector if any of constraints honors
+// them, and its tolerations if any honors node taints. Without the NodeInclusionPolicy feature,
+// node affinity is always honored and node taints never are.
+func (pl *PodTopologySpread) signNodeInclusion(pod *v1.Pod, constraints []v1.TopologySpreadConstraint) ([]fwk.SignFragment, *fwk.Status) {
+	var honorNodeAffinity, honorNodeTaints bool
+	for _, c := range constraints {
+		if !pl.enableNodeInclusionPolicyInPodTopologySpread {
+			honorNodeAffinity = true
+			continue
+		}
+		// Unset policies default to Honor for node affinity and to Ignore for node taints.
+		if c.NodeAffinityPolicy == nil || *c.NodeAffinityPolicy == v1.NodeInclusionPolicyHonor {
+			honorNodeAffinity = true
+		}
+		if c.NodeTaintsPolicy != nil && *c.NodeTaintsPolicy == v1.NodeInclusionPolicyHonor {
+			honorNodeTaints = true
+		}
+	}
+	var fragments []fwk.SignFragment
+	if honorNodeAffinity {
+		aff, err := fwk.NodeAffinitySigner(pod)
+		if err != nil {
+			return nil, fwk.AsStatus(err)
+		}
+		fragments = append(fragments,
+			fwk.SignFragment{Key: fwk.NodeAffinitySignerName, Value: aff},
+			fwk.SignFragment{Key: fwk.NodeSelectorSignerName, Value: pod.Spec.NodeSelector},
+		)
+	}
+	if honorNodeTaints {
+		fragments = append(fragments, fwk.SignFragment{Key: fwk.TolerationsSignerName, Value: fwk.TolerationsSigner(pod)})
+	}
+	return fragments, nil
 }
 
 const (

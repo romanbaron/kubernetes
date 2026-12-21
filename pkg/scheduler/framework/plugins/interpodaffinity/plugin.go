@@ -67,7 +67,7 @@ func (pl *InterPodAffinity) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.Sig
 	}
 
 	// Labels are not signed. Which label keys existing pods' terms look at is cluster state, so
-	// the cluster-state signature (see SignClusterState) has the pod's labels on those keys only.
+	// the cluster-state signature (see SignPodWithClusterState) has the pod's labels on those keys only.
 	return nil, nil
 }
 

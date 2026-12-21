@@ -46,8 +46,8 @@ type batchHandle interface {
 	RunPreScorePluginsExcept(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo, except sets.Set[string]) *fwk.Status
 	RunRawScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
 	NormalizeScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores) *fwk.Status
-	SignClusterState(ctx context.Context, pod *v1.Pod) fwk.PodSignature
-	NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod) ([]framework.NamedPreScoreExtension, bool)
+	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments)
+	NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) ([]framework.NamedPreScoreExtension, bool)
 	RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status
 	NormalizePluginScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, scores []fwk.NodePluginScores) *fwk.Status
 }
@@ -232,11 +232,13 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, pod *v1.P
 	// We will check this against the next pod when we give the
 	// next hint.
 	if signature != nil && otherNodes != nil && otherNodes.Len() > 0 {
-		clusterSignature := b.handle.SignClusterState(ctx, pod)
+		// The extensions are checked against the fragments just signed, not a second read of the
+		// cluster, so the batch's PreScore state matches the signature it is stored under.
+		clusterSignature, signed := b.handle.SignPodWithClusterState(ctx, pod)
 		var extensions []framework.NamedPreScoreExtension
 		ok := clusterSignature != nil
 		if ok {
-			extensions, ok = b.handle.NewBatchPreScoreExtensions(ctx, state, pod)
+			extensions, ok = b.handle.NewBatchPreScoreExtensions(ctx, state, pod, signed)
 		}
 		if !ok {
 			metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultBatchRefused).Inc()
@@ -332,7 +334,7 @@ func (b *OpportunisticBatch) batchStateCompatible(ctx context.Context, pod *v1.P
 	}
 
 	// Signed last: it reads the cluster state, which costs more than the checks above.
-	if clusterSignature := b.handle.SignClusterState(ctx, pod); clusterSignature == nil || !bytes.Equal(clusterSignature, b.state.clusterSignature) {
+	if clusterSignature, _ := b.handle.SignPodWithClusterState(ctx, pod); clusterSignature == nil || !bytes.Equal(clusterSignature, b.state.clusterSignature) {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushClusterStateMismatch)
 		return false
 	}

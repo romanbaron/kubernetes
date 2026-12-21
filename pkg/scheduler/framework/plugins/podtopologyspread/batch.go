@@ -36,12 +36,12 @@ var (
 
 const defaultSelectorSignerName = "PodTopologySpread.DefaultSelector"
 
-// SignClusterState signs the selector of the default constraints, which the Services and
+// SignPodWithClusterState signs the selector of the default constraints, which the Services and
 // controllers selecting the pod determine. Explicit constraints are in the pod signature. An empty
 // selector means the default constraints don't apply and this plugin doesn't score the pod.
 // Default DoNotSchedule constraints that apply can change other nodes' feasibility, so those pods
 // are not signed.
-func (pl *PodTopologySpread) SignClusterState(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+func (pl *PodTopologySpread) SignPodWithClusterState(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	if len(pod.Spec.TopologySpreadConstraints) > 0 || len(pl.defaultConstraints) == 0 {
 		return nil, nil
 	}
@@ -59,7 +59,11 @@ func (pl *PodTopologySpread) SignClusterState(_ context.Context, pod *v1.Pod) ([
 // NewBatchPreScoreExtension copies the spread counts from the first pod's PreScore state. It
 // decides from that state which constraints applied, rather than recomputing them, so the counts
 // match the scores that were cached. It accepts only on positive evidence.
-func (pl *PodTopologySpread) NewBatchPreScoreExtension(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (framework.BatchPreScoreExtension, bool) {
+//
+// The batch is keyed by the default selector in signed, which SignPodWithClusterState produced just
+// before. The listers are not read again: a Service changing since then would let the counts
+// disagree with the stored signature. The signed selector must agree with the one PreScore used.
+func (pl *PodTopologySpread) NewBatchPreScoreExtension(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) (framework.BatchPreScoreExtension, bool) {
 	refuse := func(reason string) (framework.BatchPreScoreExtension, bool) {
 		klog.FromContext(ctx).V(5).Info("Pod can't start a batch", "pod", klog.KObj(pod), "reason", reason)
 		return nil, false
@@ -68,11 +72,23 @@ func (pl *PodTopologySpread) NewBatchPreScoreExtension(ctx context.Context, stat
 	if !explicit && len(pl.defaultConstraints) == 0 {
 		return nil, true
 	}
+	var signedSelector string
+	if !explicit {
+		var ok bool
+		if signedSelector, ok = signed[defaultSelectorSignerName].(string); !ok {
+			return refuse("default selector not signed")
+		}
+	}
 	if state.GetSkipScorePlugins().Has(Name) {
 		if explicit {
 			// PreScore only skips explicit ScheduleAnyway constraints when there are no nodes,
 			// which never creates a batch.
 			return refuse("topology spread scoring was skipped")
+		}
+		if signedSelector != "" {
+			// PreScore skipped because nothing selected the pod then, so there are no counts
+			// for the selector signed.
+			return refuse("default selector appeared since PreScore")
 		}
 		// No Service or controller selected the pod; the signed empty selector covers it.
 		return nil, true
@@ -81,8 +97,8 @@ func (pl *PodTopologySpread) NewBatchPreScoreExtension(ctx context.Context, stat
 	if err != nil || s == nil || len(s.Constraints) == 0 {
 		return refuse("topology spread scoring state unavailable")
 	}
-	if !explicit &&s.Constraints[0].Selector.String() != pl.defaultSelector(pod).String() {
-		// The batch is keyed by the selector signed now; the counts must be for the same one.
+	if !explicit && s.Constraints[0].Selector.String() != signedSelector {
+		// The batch is keyed by the signed selector; the counts must be for the same one.
 		return refuse("default selector changed since PreScore")
 	}
 	return &spreadPreScoreExtension{

@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -34,6 +35,8 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/nodeaffinity"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
 	plugintesting "k8s.io/kubernetes/pkg/scheduler/framework/plugins/testing"
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 )
@@ -87,7 +90,7 @@ func fullSignature(ctx context.Context, t *testing.T, p *PodTopologySpread, pod 
 	if !status.IsSuccess() {
 		return nil
 	}
-	cluster := framework.SignClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	cluster, _ := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
 	if cluster == nil {
 		return nil
 	}
@@ -101,7 +104,30 @@ func fullSignature(ctx context.Context, t *testing.T, p *PodTopologySpread, pod 
 	return b
 }
 
-func TestSignClusterState(t *testing.T) {
+// newExtension signs the pod's cluster state and builds the extension from those fragments, the
+// way the runtime does when it creates a batch.
+func newExtension(ctx context.Context, t *testing.T, p *PodTopologySpread, state fwk.CycleState, pod *v1.Pod) (framework.BatchPreScoreExtension, bool) {
+	t.Helper()
+	sig, signed := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	if sig == nil {
+		t.Fatalf("the cluster state of pod %s/%s wasn't signed", pod.Namespace, pod.Name)
+	}
+	return p.NewBatchPreScoreExtension(ctx, state, pod, signed)
+}
+
+// setServices replaces the plugin's Service lister with one holding services.
+func setServices(t *testing.T, p *PodTopologySpread, services ...*v1.Service) {
+	t.Helper()
+	indexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc})
+	for _, svc := range services {
+		if err := indexer.Add(svc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.services = corelisters.NewServiceLister(indexer)
+}
+
+func TestSignPodWithClusterState(t *testing.T) {
 	spreadByZone := v1.TopologySpreadConstraint{
 		MaxSkew:           1,
 		TopologyKey:       v1.LabelTopologyZone,
@@ -186,7 +212,7 @@ func TestSignClusterState(t *testing.T) {
 			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &tt.args, cache.NewSnapshot(nil, batchTestNodes()), tt.objs)
 			p := pl.(*PodTopologySpread)
 
-			fragments, status := p.SignClusterState(ctx, tt.pod)
+			fragments, status := p.SignPodWithClusterState(ctx, tt.pod)
 			if got := !status.IsSuccess(); got != tt.wantRefused {
 				t.Fatalf("refused: got %v (%v), want %v", got, status, tt.wantRefused)
 			}
@@ -269,7 +295,7 @@ func TestNewBatchPreScoreExtension(t *testing.T) {
 			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &tt.args, cache.NewSnapshot(existing, batchTestNodes()), tt.objs)
 			p := pl.(*PodTopologySpread)
 
-			ext, ok := p.NewBatchPreScoreExtension(ctx, scoreFirstPod(ctx, t, p, tt.pod), tt.pod)
+			ext, ok := newExtension(ctx, t, p, scoreFirstPod(ctx, t, p, tt.pod), tt.pod)
 			if !ok {
 				t.Fatal("NewBatchPreScoreExtension refused the pod")
 			}
@@ -304,7 +330,7 @@ func TestSpreadPreScoreExtensionAddPod(t *testing.T) {
 
 	first := webPod("p1", "ns1")
 	state := scoreFirstPod(ctx, t, p, first)
-	ext, ok := p.NewBatchPreScoreExtension(ctx, state, first)
+	ext, ok := newExtension(ctx, t, p, state, first)
 	if !ok {
 		t.Fatal("NewBatchPreScoreExtension refused the pod")
 	}
@@ -400,7 +426,7 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 
 			first := tt.newPod("p0")
 			before := setup(existing)
-			ext, ok := before.NewBatchPreScoreExtension(ctx, scoreFirstPod(ctx, t, before, first), first)
+			ext, ok := newExtension(ctx, t, before, scoreFirstPod(ctx, t, before, first), first)
 			if !ok {
 				t.Fatal("NewBatchPreScoreExtension refused the pod")
 			}
@@ -475,25 +501,35 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 	}
 }
 
-// TestSignClusterStateSeesServiceChanges checks that later pods are signed against the Services
+// TestSignPodWithClusterStateSeesServiceChanges checks that later pods are signed against the Services
 // that exist when they are scheduled, not when the batch started, and that a batch isn't started
 // from counts built for a different selector than the one signed.
-func TestSignClusterStateSeesServiceChanges(t *testing.T) {
+func TestSignPodWithClusterStateSeesServiceChanges(t *testing.T) {
 	tests := []struct {
 		name          string
 		objs          []runtime.Object
 		servicesLater []*v1.Service
+		// wantPreScoreSkipped: nothing selected the first pod during PreScore.
+		wantPreScoreSkipped bool
 		// wantRefused: the first pod's PreScore counts were built for the old selector.
 		wantRefused bool
 	}{
 		{
-			name:          "a Service created during the batch selects the pods",
-			servicesLater: []*v1.Service{webService("ns1")},
+			// PreScore skipped, so the batch would be keyed by the new selector with no counts.
+			name:                "a Service created after the skipped PreScore selects the pods",
+			servicesLater:       []*v1.Service{webService("ns1")},
+			wantPreScoreSkipped: true,
+			wantRefused:         true,
 		},
 		{
 			name:        "the Service selecting the pods is deleted during the batch",
 			objs:        []runtime.Object{webService("ns1")},
 			wantRefused: true,
+		},
+		{
+			name:          "an unrelated Service is created after PreScore",
+			objs:          []runtime.Object{webService("ns1")},
+			servicesLater: []*v1.Service{webService("ns1"), webService("ns2")},
 		},
 	}
 	for _, tt := range tests {
@@ -507,23 +543,250 @@ func TestSignClusterStateSeesServiceChanges(t *testing.T) {
 
 			first := webPod("p1", "ns1")
 			state := scoreFirstPod(ctx, t, p, first)
+			if got := state.GetSkipScorePlugins().Has(Name); got != tt.wantPreScoreSkipped {
+				t.Fatalf("PreScore skipped: got %v, want %v", got, tt.wantPreScoreSkipped)
+			}
 			before := fullSignature(ctx, t, p, first)
 			if got := fullSignature(ctx, t, p, webPod("p2", "ns1")); !bytes.Equal(got, before) {
 				t.Fatalf("before the Services change: got %s, want %s", got, before)
 			}
 
-			indexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc})
-			for _, svc := range tt.servicesLater {
-				if err := indexer.Add(svc); err != nil {
+			setServices(t, p, tt.servicesLater...)
+			if got := fullSignature(ctx, t, p, webPod("p3", "ns1")); bytes.Equal(got, before) == tt.wantRefused {
+				t.Errorf("signature changed by the Services change: got %v, want %v", !bytes.Equal(got, before), tt.wantRefused)
+			}
+			if _, ok := newExtension(ctx, t, p, state, first); ok == tt.wantRefused {
+				t.Errorf("batch start refused: got %v, want %v", !ok, tt.wantRefused)
+			}
+		})
+	}
+}
+
+// TestNewBatchPreScoreExtensionUsesSignedSelector checks that the extension is validated against
+// the default selector signed into the batch's cluster-state signature, not against the listers
+// read again, which may have changed since signing.
+func TestNewBatchPreScoreExtensionUsesSignedSelector(t *testing.T) {
+	tests := []struct {
+		name string
+		// The Services when the first pod is scored, when its cluster state is signed, and when
+		// the extension is built.
+		atPreScore, atSign, atExtension []*v1.Service
+		wantRefused                     bool
+		wantExtension                   bool
+	}{
+		{
+			// The signed selector has no counts; a fresh read would see the empty selector again.
+			name:        "PreScore skipped, a Service appears for signing and disappears before the extension",
+			atSign:      []*v1.Service{webService("ns1")},
+			wantRefused: true,
+		},
+		{
+			// The counts are for the selector a fresh read would see, not for the signed one.
+			name:        "the Service is gone for signing and reappears before the extension",
+			atPreScore:  []*v1.Service{webService("ns1")},
+			atExtension: []*v1.Service{webService("ns1")},
+			wantRefused: true,
+		},
+		{
+			name:          "the Service disappears after signing",
+			atPreScore:    []*v1.Service{webService("ns1")},
+			atSign:        []*v1.Service{webService("ns1")},
+			wantExtension: true,
+		},
+		{
+			name:        "PreScore skipped, a Service appears after signing",
+			atExtension: []*v1.Service{webService("ns1")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			args := config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting}
+			existing := []*v1.Pod{st.MakePod().Name("e1").Namespace("ns1").Label("app", "web").Node("node-a").Obj()}
+			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(existing, batchTestNodes()), nil)
+			p := pl.(*PodTopologySpread)
+			first := webPod("p1", "ns1")
+
+			setServices(t, p, tt.atPreScore...)
+			state := scoreFirstPod(ctx, t, p, first)
+			setServices(t, p, tt.atSign...)
+			sig, signed := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, first)
+			if sig == nil {
+				t.Fatal("the first pod's cluster state wasn't signed")
+			}
+			setServices(t, p, tt.atExtension...)
+
+			ext, ok := p.NewBatchPreScoreExtension(ctx, state, first, signed)
+			if ok == tt.wantRefused {
+				t.Fatalf("batch start refused: got %v, want %v", !ok, tt.wantRefused)
+			}
+			if got := ext != nil; got != tt.wantExtension {
+				t.Errorf("extension: got %v, want %v", got, tt.wantExtension)
+			}
+		})
+	}
+}
+
+func TestNewBatchPreScoreExtensionWithoutSignedSelector(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	args := config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting}
+	pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(nil, batchTestNodes()), []runtime.Object{webService("ns1")})
+	p := pl.(*PodTopologySpread)
+	first := webPod("p1", "ns1")
+	if _, ok := p.NewBatchPreScoreExtension(ctx, scoreFirstPod(ctx, t, p, first), first, framework.ClusterStateFragments{}); ok {
+		t.Error("batch started without a signed default selector")
+	}
+}
+
+// TestSignPodNodeInclusion checks that the pod's node affinity and tolerations are signed when the
+// constraints that can apply to it count pods only on the nodes they allow, with exactly the keys
+// and values that the NodeAffinity and TaintToleration plugins sign.
+func TestSignPodNodeInclusion(t *testing.T) {
+	honor, ignore := v1.NodeInclusionPolicyHonor, v1.NodeInclusionPolicyIgnore
+	constraint := func(affinityPolicy, taintsPolicy *v1.NodeInclusionPolicy) v1.TopologySpreadConstraint {
+		return v1.TopologySpreadConstraint{
+			MaxSkew:            1,
+			TopologyKey:        v1.LabelTopologyZone,
+			WhenUnsatisfiable:  v1.ScheduleAnyway,
+			LabelSelector:      &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			NodeAffinityPolicy: affinityPolicy,
+			NodeTaintsPolicy:   taintsPolicy,
+		}
+	}
+	withNodeSelector := func(p *v1.Pod) *v1.Pod {
+		p.Spec.NodeSelector = map[string]string{"disk": "ssd"}
+		return p
+	}
+	withNodeAffinity := func(p *v1.Pod) *v1.Pod {
+		p.Spec.Affinity = &v1.Affinity{NodeAffinity: &v1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{
+				NodeSelectorTerms: []v1.NodeSelectorTerm{{
+					MatchExpressions: []v1.NodeSelectorRequirement{{Key: "disk", Operator: v1.NodeSelectorOpIn, Values: []string{"ssd"}}},
+				}},
+			},
+		}}
+		return p
+	}
+	withToleration := func(p *v1.Pod) *v1.Pod {
+		p.Spec.Tolerations = []v1.Toleration{{Key: "dedicated", Operator: v1.TolerationOpExists, Effect: v1.TaintEffectNoSchedule}}
+		return p
+	}
+	tests := []struct {
+		name                   string
+		defaultConstraints     []v1.TopologySpreadConstraint
+		explicit               []v1.TopologySpreadConstraint
+		disableInclusion       bool
+		wantNodeAffinitySigned bool
+		wantTolerationsSigned  bool
+	}{
+		{
+			name:                   "default constraints honor node affinity by default",
+			defaultConstraints:     systemDefaultConstraints,
+			wantNodeAffinitySigned: true,
+		},
+		{
+			name:                   "default constraints honoring node taints",
+			defaultConstraints:     []v1.TopologySpreadConstraint{constraint(nil, &honor)},
+			wantNodeAffinitySigned: true,
+			wantTolerationsSigned:  true,
+		},
+		{
+			name:                  "explicit constraint ignoring node affinity, honoring node taints",
+			defaultConstraints:    systemDefaultConstraints,
+			explicit:              []v1.TopologySpreadConstraint{constraint(&ignore, &honor)},
+			wantTolerationsSigned: true,
+		},
+		{
+			name:                   "explicit constraints, one honoring node affinity",
+			explicit:               []v1.TopologySpreadConstraint{constraint(&ignore, &ignore), constraint(&honor, nil)},
+			wantNodeAffinitySigned: true,
+		},
+		{
+			name:                   "node inclusion policies disabled: node affinity always, node taints never",
+			explicit:               []v1.TopologySpreadConstraint{constraint(&ignore, &honor)},
+			disableInclusion:       true,
+			wantNodeAffinitySigned: true,
+		},
+		{
+			name: "no constraints",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			p := &PodTopologySpread{
+				defaultConstraints:                           tt.defaultConstraints,
+				enableNodeInclusionPolicyInPodTopologySpread: !tt.disableInclusion,
+			}
+			newPod := func(name string) *v1.Pod {
+				pod := webPod(name, "ns1")
+				pod.Spec.TopologySpreadConstraints = tt.explicit
+				return pod
+			}
+			// Combined by key and serialized, the way the framework does.
+			byKey := func(fragments []fwk.SignFragment, status *fwk.Status) map[string]json.RawMessage {
+				t.Helper()
+				if !status.IsSuccess() {
+					t.Fatalf("SignPod refused the pod: %v", status)
+				}
+				out := map[string]json.RawMessage{}
+				for _, f := range fragments {
+					b, err := json.Marshal(f.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out[f.Key] = b
+				}
+				return out
+			}
+			sign := func(pod *v1.Pod) []byte {
+				t.Helper()
+				b, err := json.Marshal(byKey(p.SignPod(ctx, pod)))
+				if err != nil {
 					t.Fatal(err)
 				}
+				return b
 			}
-			p.services = corelisters.NewServiceLister(indexer)
-			if got := fullSignature(ctx, t, p, webPod("p3", "ns1")); bytes.Equal(got, before) {
-				t.Error("want a different signature after the Services change")
+
+			want := sign(newPod("p1"))
+			if again := sign(newPod("p2")); !bytes.Equal(again, want) {
+				t.Errorf("same pod spec: got %s, want %s", again, want)
 			}
-			if _, ok := p.NewBatchPreScoreExtension(ctx, state, first); ok == tt.wantRefused {
-				t.Errorf("batch start refused: got %v, want %v", !ok, tt.wantRefused)
+			for _, c := range []struct {
+				name       string
+				pod        *v1.Pod
+				wantSigned bool
+			}{
+				{"node selector", withNodeSelector(newPod("p3")), tt.wantNodeAffinitySigned},
+				{"node affinity", withNodeAffinity(newPod("p4")), tt.wantNodeAffinitySigned},
+				{"tolerations", withToleration(newPod("p5")), tt.wantTolerationsSigned},
+			} {
+				if got := !bytes.Equal(sign(c.pod), want); got != c.wantSigned {
+					t.Errorf("%s signed: got %v, want %v", c.name, got, c.wantSigned)
+				}
+			}
+
+			// The node inclusion fragments must be the ones the other plugins sign, so the
+			// framework's merge by key keeps one value whichever plugin signs it last.
+			full := withToleration(withNodeAffinity(withNodeSelector(newPod("p6"))))
+			got := byKey(p.SignPod(ctx, full))
+			wantFragments := map[string]json.RawMessage{}
+			if tt.wantNodeAffinitySigned {
+				maps.Copy(wantFragments, byKey((&nodeaffinity.NodeAffinity{}).SignPod(ctx, full)))
+			}
+			if tt.wantTolerationsSigned {
+				maps.Copy(wantFragments, byKey((&tainttoleration.TaintToleration{}).SignPod(ctx, full)))
+			}
+			for _, key := range []string{fwk.NodeAffinitySignerName, fwk.NodeSelectorSignerName, fwk.TolerationsSignerName} {
+				w, wantOK := wantFragments[key]
+				g, gotOK := got[key]
+				if gotOK != wantOK || !bytes.Equal(g, w) {
+					t.Errorf("fragment %q: got %s (present %v), want %s (present %v)", key, g, gotOK, w, wantOK)
+				}
 			}
 		})
 	}

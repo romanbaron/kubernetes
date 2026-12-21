@@ -52,6 +52,8 @@ type snapshotBackupData struct {
 	usedPVCRefCounts                                          map[string]int
 	podGroupStates                                            map[fwk.EntityKey]*podGroupStateSnapshot
 	affinityLabelKeys                                         *framework.AffinityLabelKeys
+	assumedPodStates                                          map[string]*assumedPodState
+	assumedPodKeys                                            []string
 }
 
 // newSnapshotBackupData is creating a snapshotBackupData struct and it is filling it with original data from snapshot.
@@ -66,6 +68,8 @@ func newSnapshotBackupData(s *Snapshot) *snapshotBackupData {
 		usedPVCRefCounts:  s.usedPVCRefCounts,
 		podGroupStates:    s.podGroupStates,
 		affinityLabelKeys: s.affinityLabelKeys,
+		assumedPodStates:  s.assumedPodStates,
+		assumedPodKeys:    s.assumedPodKeys,
 	}
 }
 
@@ -79,6 +83,8 @@ func (b *snapshotBackupData) restore(s *Snapshot) {
 	s.usedPVCRefCounts = b.usedPVCRefCounts
 	s.podGroupStates = b.podGroupStates
 	s.affinityLabelKeys = b.affinityLabelKeys
+	s.assumedPodStates = b.assumedPodStates
+	s.assumedPodKeys = b.assumedPodKeys
 }
 
 // Snapshot is a snapshot of cache NodeInfo and NodeTree order. The scheduler takes a
@@ -309,9 +315,16 @@ func (s *Snapshot) StartMutations() error {
 	s.usedPVCRefCounts = make(map[string]int)
 	maps.Copy(s.usedPVCRefCounts, s.snapshotBackup.usedPVCRefCounts)
 
-	if s.snapshotBackup.affinityLabelKeys != nil {
-		s.affinityLabelKeys = s.snapshotBackup.affinityLabelKeys.Clone()
+	s.affinityLabelKeys = s.snapshotBackup.affinityLabelKeys.Clone()
+
+	// Pods assumed or forgotten during the session are undone by EndMutations, so their
+	// bookkeeping must be too: otherwise the next UpdateSnapshot would forget a pod that the
+	// restored state doesn't hold. The states themselves are not modified after AssumePod.
+	s.assumedPodStates = maps.Clone(s.snapshotBackup.assumedPodStates)
+	if s.assumedPodStates == nil {
+		s.assumedPodStates = make(map[string]*assumedPodState)
 	}
+	s.assumedPodKeys = slices.Clone(s.snapshotBackup.assumedPodKeys)
 
 	if s.genericWorkloadEnabled {
 		s.podGroupStates = make(map[fwk.EntityKey]*podGroupStateSnapshot)
@@ -559,6 +572,12 @@ func (s *Snapshot) AffinityLabelKeys(namespace string) sets.Set[string] {
 	return s.affinityLabelKeys.Keys(namespace)
 }
 
+// RequiredAntiAffinityLabelKeys returns the label keys selected by the required anti-affinity
+// terms of the snapshot's pods that can apply to pods in namespace.
+func (s *Snapshot) RequiredAntiAffinityLabelKeys(namespace string) sets.Set[string] {
+	return s.affinityLabelKeys.RequiredAntiAffinityKeys(namespace)
+}
+
 func (s *Snapshot) IsPVCUsedByPods(key string) bool {
 	return s.usedPVCRefCounts[key] > 0
 }
@@ -636,7 +655,8 @@ func (s *Snapshot) AssumePod(podInfo *framework.PodInfo) error {
 // Reverting havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList applies only if
 // the InterPodAffinityHostnameFastPath feature gate is enabled, otherwise it's skipped.
 // Reverting the affinity lists relies on the LIFO Assume/Forget contract documented on
-// assumedPodState.
+// assumedPodState. If the pod can't be removed from its node, ForgetPod returns an error and
+// keeps the pod's assumed state.
 // This function is not thread safe, so it should be executed when no other routines can write/read from the snapshot.
 func (s *Snapshot) ForgetPod(logger klog.Logger, pod *v1.Pod) error {
 	key, err := framework.GetPodKey(pod)
@@ -647,6 +667,29 @@ func (s *Snapshot) ForgetPod(logger klog.Logger, pod *v1.Pod) error {
 	if !ok {
 		return fmt.Errorf("assumed pod %q not found in the snapshot", key)
 	}
+	assumedPod := state.pod
+	nodeName := assumedPod.Spec.NodeName
+	// The assumed state is consumed only once the pod is removed from its node, so that a
+	// failed ForgetPod keeps it for a retry or the next UpdateSnapshot.
+	nodeInfo, ok := s.nodeInfoMap[nodeName]
+	if !ok {
+		return fmt.Errorf("node %q of assumed pod %q not found in the snapshot", nodeName, key)
+	}
+	if nodeInfo.Node() == nil && !slices.ContainsFunc(nodeInfo.Pods, func(p fwk.PodInfo) bool {
+		k, err := framework.GetPodKey(p.GetPod())
+		return err == nil && k == key
+	}) {
+		// RemovePod can't report a missing pod on a NodeInfo without a Node.
+		return fmt.Errorf("assumed pod %q not found on node %q in the snapshot", key, nodeName)
+	}
+	// Calling RemovePod increases the Generation number of the nodeInfo.
+	// Since this operation only affects the snapshot,
+	// we should keep the old number to remain consistent with the cached value.
+	oldGeneration := nodeInfo.Generation
+	if err := nodeInfo.RemovePod(logger, pod); err != nil {
+		return err
+	}
+	nodeInfo.Generation = oldGeneration
 	delete(s.assumedPodStates, key)
 	// The LIFO Assume/Forget contract (see assumedPodState) guarantees the pod
 	// being forgotten is the last assumed one, so its key is popped from the end.
@@ -655,39 +698,28 @@ func (s *Snapshot) ForgetPod(logger klog.Logger, pod *v1.Pod) error {
 	} else {
 		utilruntime.HandleErrorWithLogger(logger, nil, "Cannot remove assumed pod key on ForgetPod: the pod is not the last assumed one", "pod", klog.KObj(pod))
 	}
-	assumedPod := state.pod
+	// Uncount the keys only once the pod was found: the keys may be shared with pods the
+	// snapshot holds, and uncounting a pod it doesn't hold would drop them.
 	s.affinityLabelKeys.RemovePod(assumedPod)
-	nodeName := assumedPod.Spec.NodeName
-	if nodeInfo, ok := s.nodeInfoMap[nodeName]; ok {
-		// Calling RemovePod increases the Generation number of the nodeInfo.
-		// Since this operation only affects the snapshot,
-		// we should keep the old number to remain consistent with the cached value.
-		oldGeneration := nodeInfo.Generation
-		err := nodeInfo.RemovePod(logger, pod)
-		if err != nil {
-			return err
+	// Undo only what this pod's AssumePod added to the snapshot-wide
+	// indexes; the NodeInfo's own indexes are maintained by RemovePod.
+	if state.addedToAffinityList {
+		s.havePodsWithAffinityNodeInfoList = removeAssumedNodeInfo(logger, s.havePodsWithAffinityNodeInfoList, nodeInfo, "havePodsWithAffinityNodeInfoList", pod)
+	}
+	if state.addedToAntiAffinityList {
+		s.havePodsWithRequiredAntiAffinityNodeInfoList = removeAssumedNodeInfo(logger, s.havePodsWithRequiredAntiAffinityNodeInfoList, nodeInfo, "havePodsWithRequiredAntiAffinityNodeInfoList", pod)
+	}
+	if state.addedToNonHostScopedAntiAffinityList {
+		s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList = removeAssumedNodeInfo(logger, s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList, nodeInfo, "havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList", pod)
+	}
+	for pvcKey := range framework.PodPVCKeys(pod) {
+		s.usedPVCRefCounts[pvcKey]--
+		if s.usedPVCRefCounts[pvcKey] <= 0 {
+			delete(s.usedPVCRefCounts, pvcKey)
 		}
-		nodeInfo.Generation = oldGeneration
-		// Undo only what this pod's AssumePod added to the snapshot-wide
-		// indexes; the NodeInfo's own indexes are maintained by RemovePod.
-		if state.addedToAffinityList {
-			s.havePodsWithAffinityNodeInfoList = removeAssumedNodeInfo(logger, s.havePodsWithAffinityNodeInfoList, nodeInfo, "havePodsWithAffinityNodeInfoList", pod)
-		}
-		if state.addedToAntiAffinityList {
-			s.havePodsWithRequiredAntiAffinityNodeInfoList = removeAssumedNodeInfo(logger, s.havePodsWithRequiredAntiAffinityNodeInfoList, nodeInfo, "havePodsWithRequiredAntiAffinityNodeInfoList", pod)
-		}
-		if state.addedToNonHostScopedAntiAffinityList {
-			s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList = removeAssumedNodeInfo(logger, s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList, nodeInfo, "havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList", pod)
-		}
-		for pvcKey := range framework.PodPVCKeys(pod) {
-			s.usedPVCRefCounts[pvcKey]--
-			if s.usedPVCRefCounts[pvcKey] <= 0 {
-				delete(s.usedPVCRefCounts, pvcKey)
-			}
-		}
-		if len(nodeInfo.Pods) == 0 && nodeInfo.Node() == nil {
-			delete(s.nodeInfoMap, nodeName)
-		}
+	}
+	if len(nodeInfo.Pods) == 0 && nodeInfo.Node() == nil {
+		delete(s.nodeInfoMap, nodeName)
 	}
 	// Update the pod group state in the snapshot if the pod belongs to a pod group.
 	if !s.genericWorkloadEnabled || pod.Spec.SchedulingGroup == nil {
@@ -729,7 +761,12 @@ func (s *Snapshot) forgetAllAssumedPods(logger klog.Logger) {
 // list is returned unchanged.
 func removeAssumedNodeInfo(logger klog.Logger, list []fwk.NodeInfo, nodeInfo fwk.NodeInfo, listName string, pod *v1.Pod) []fwk.NodeInfo {
 	if len(list) == 0 || list[len(list)-1] != nodeInfo {
-		utilruntime.HandleErrorWithLogger(logger, nil, "Cannot revert snapshot index on ForgetPod: list does not end with the assumed pod's node", "list", listName, "pod", klog.KObj(pod), "node", nodeInfo.Node().Name)
+		// A placeholder NodeInfo (pods but no Node yet) has no Node to name.
+		nodeName := ""
+		if node := nodeInfo.Node(); node != nil {
+			nodeName = node.Name
+		}
+		utilruntime.HandleErrorWithLogger(logger, nil, "Cannot revert snapshot index on ForgetPod: list does not end with the assumed pod's node", "list", listName, "pod", klog.KObj(pod), "node", nodeName)
 		return list
 	}
 	list[len(list)-1] = nil

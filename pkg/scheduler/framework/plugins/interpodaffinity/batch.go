@@ -29,24 +29,30 @@ var _ framework.ClusterStateSignPlugin = &InterPodAffinity{}
 
 const existingTermLabelsSignerName = "InterPodAffinity.ExistingTermLabels"
 
-// SignClusterState signs the pod's labels on the keys that existing pods' terms in its namespace
+// SignPodWithClusterState signs the pod's labels on the keys that existing pods' terms in its namespace
 // select on. Two pods without terms of their own are treated the same by this plugin if they have
 // the same values on those keys. Required anti-affinity terms only affect Filter, but are included
 // so that pods which would fail on many cached nodes don't share a batch.
 //
+// With IgnorePreferredTermsOfExistingPods, Score is skipped for pods without terms of their own,
+// which are the only pods signed, so only the keys of existing pods' required anti-affinity terms,
+// which Filter still checks, are signed.
+//
 // The keys come from the snapshot's index, so signing costs O(keys). Without the index, the pod
 // isn't signed: collecting the keys would walk every pod with affinity terms.
-func (pl *InterPodAffinity) SignClusterState(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
-	if pl.args.IgnorePreferredTermsOfExistingPods {
-		// Existing pods' terms then only matter for Filter, which re-checks every hint.
-		return nil, nil
-	}
+func (pl *InterPodAffinity) SignPodWithClusterState(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	l, ok := pl.sharedLister.(framework.AffinityLabelKeysLister)
 	if !ok {
 		return nil, fwk.NewStatus(fwk.Unschedulable, "the snapshot keeps no index of affinity label keys")
 	}
+	var keys sets.Set[string]
+	if pl.args.IgnorePreferredTermsOfExistingPods {
+		keys = l.RequiredAntiAffinityLabelKeys(pod.Namespace)
+	} else {
+		keys = l.AffinityLabelKeys(pod.Namespace)
+	}
 	return []fwk.SignFragment{
-		{Key: existingTermLabelsSignerName, Value: project(pod.Labels, l.AffinityLabelKeys(pod.Namespace))},
+		{Key: existingTermLabelsSignerName, Value: project(pod.Labels, keys)},
 	}, nil
 }
 

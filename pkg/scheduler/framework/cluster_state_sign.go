@@ -34,7 +34,7 @@ import (
 // caching (#142726); it may move to k8s.io/kube-scheduler/framework later.
 type ClusterStateSignPlugin interface {
 	fwk.SignPlugin
-	// SignClusterState returns the cluster facts that decide how the plugin treats pod, read from
+	// SignPodWithClusterState returns the cluster facts that decide how the plugin treats pod, read from
 	// the scheduler's snapshot and listers at the time of the call. Results are only comparable
 	// when computed against the same cluster state, so they must not be cached with the pod. It
 	// must be cheap: no walks over all nodes or pods. A non-success status means the pod can't be
@@ -44,25 +44,31 @@ type ClusterStateSignPlugin interface {
 	// can leave the signature and the plugin's scores disagreeing for that pod. As with other
 	// cluster changes during a batch, that only skews scores, and the hinted node is always
 	// filtered again.
-	SignClusterState(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status)
+	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status)
 }
 
-// SignClusterState combines the cluster-state fragments of plugins for pod. It returns nil if a
-// plugin can't sign the pod, and an empty, non-nil signature if there are no plugins.
-func SignClusterState(ctx context.Context, plugins []ClusterStateSignPlugin, pod *v1.Pod) fwk.PodSignature {
+// ClusterStateFragments are the cluster-state fragment values by key that a cluster-state
+// signature was built from.
+type ClusterStateFragments map[string]any
+
+// SignPodWithClusterState combines the cluster-state fragments of plugins for pod. It returns a nil
+// signature if a plugin can't sign the pod, and an empty, non-nil signature if there are no
+// plugins. It also returns the fragments the signature was built from, so that a batch can be
+// validated against exactly the cluster state it is keyed by (see BatchPreScorePlugin).
+func SignPodWithClusterState(ctx context.Context, plugins []ClusterStateSignPlugin, pod *v1.Pod) (fwk.PodSignature, ClusterStateFragments) {
 	if len(plugins) == 0 {
-		return fwk.PodSignature{}
+		return fwk.PodSignature{}, ClusterStateFragments{}
 	}
 	logger := klog.FromContext(ctx)
-	sig := map[string]any{}
+	sig := ClusterStateFragments{}
 	for _, pl := range plugins {
-		fragments, status := pl.SignClusterState(ctx, pod)
+		fragments, status := pl.SignPodWithClusterState(ctx, pod)
 		if !status.IsSuccess() {
 			if status.Code() == fwk.Error {
-				logger.Error(status.AsError(), "SignClusterState failed for plugin", "plugin", pl.Name(), "pod", klog.KObj(pod))
+				logger.Error(status.AsError(), "SignPodWithClusterState failed for plugin", "plugin", pl.Name(), "pod", klog.KObj(pod))
 			}
 			logger.V(5).Info("Can't sign cluster state for pod", "plugin", pl.Name(), "pod", klog.KObj(pod), "status", status)
-			return nil
+			return nil, nil
 		}
 		for _, f := range fragments {
 			sig[f.Key] = f.Value
@@ -71,9 +77,9 @@ func SignClusterState(ctx context.Context, plugins []ClusterStateSignPlugin, pod
 	b, err := json.Marshal(sig)
 	if err != nil {
 		logger.Error(err, "Marshalling cluster-state signature", "pod", klog.KObj(pod))
-		return nil
+		return nil, nil
 	}
-	return b
+	return b, sig
 }
 
 // BatchPreScorePlugin is implemented by sign plugins whose scores on nodes other than the chosen
@@ -87,9 +93,12 @@ func SignClusterState(ctx context.Context, plugins []ClusterStateSignPlugin, pod
 type BatchPreScorePlugin interface {
 	fwk.SignPlugin
 	// NewBatchPreScoreExtension is called when a batch is created, after the batch's first pod was
-	// filtered and scored, with that pod and its cycle state. It returns ok=false if the pod must
-	// not start a batch, and a nil extension if none is needed. Plugins log their own errors.
-	NewBatchPreScoreExtension(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (ext BatchPreScoreExtension, ok bool)
+	// filtered and scored, with that pod, its cycle state and the cluster-state fragments the
+	// batch is keyed by. A plugin whose PreScore depends on cluster state must check that state
+	// against signed, not read the cluster again, which may have changed since it was signed. It
+	// returns ok=false if the pod must not start a batch, and a nil extension if none is needed.
+	// Plugins log their own errors.
+	NewBatchPreScoreExtension(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed ClusterStateFragments) (ext BatchPreScoreExtension, ok bool)
 }
 
 // BatchPreScoreExtension holds a batch's copy of one plugin's PreScore state.
@@ -108,9 +117,9 @@ type NamedPreScoreExtension struct {
 	Extension BatchPreScoreExtension
 }
 
-// NewBatchPreScoreExtensions asks each plugin for its extension for a batch started by pod. It
-// returns false if pod must not start a batch.
-func NewBatchPreScoreExtensions(ctx context.Context, plugins []BatchPreScorePlugin, state fwk.CycleState, pod *v1.Pod) ([]NamedPreScoreExtension, bool) {
+// NewBatchPreScoreExtensions asks each plugin for its extension for a batch started by pod and
+// keyed by the cluster-state fragments signed. It returns false if pod must not start a batch.
+func NewBatchPreScoreExtensions(ctx context.Context, plugins []BatchPreScorePlugin, state fwk.CycleState, pod *v1.Pod, signed ClusterStateFragments) ([]NamedPreScoreExtension, bool) {
 	if len(plugins) == 0 {
 		return nil, true
 	}
@@ -121,7 +130,7 @@ func NewBatchPreScoreExtensions(ctx context.Context, plugins []BatchPreScorePlug
 	}
 	var exts []NamedPreScoreExtension
 	for _, pl := range plugins {
-		e, ok := pl.NewBatchPreScoreExtension(ctx, state, pod)
+		e, ok := pl.NewBatchPreScoreExtension(ctx, state, pod, signed)
 		if !ok {
 			logger.V(4).Info("Pod can't start a batch", "pod", klog.KObj(pod), "plugin", pl.Name())
 			return nil, false

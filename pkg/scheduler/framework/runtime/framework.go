@@ -1036,7 +1036,7 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 
 // SignPod returns a signature for a given pod. Any two pods with the same signature should get
 // the same feasibility and scoring for the same set of nodes in the same state, provided their
-// cluster-state signatures (see SignClusterState) are also equal. If one or more plugins
+// cluster-state signatures (see SignPodWithClusterState) are also equal. If one or more plugins
 // is unable to construct a signature for the pod, the result will be nil, which means
 // there is no way to compare this pod against others, and will turn off a number of optimizations
 // for this pod.
@@ -1998,12 +1998,12 @@ func (f *frameworkImpl) StoreScheduleResults(ctx context.Context, pod *v1.Pod, s
 	f.batch.StoreScheduleResults(ctx, pod, state, signature, hintedNode, chosenNode, otherNodes, cycleCount)
 }
 
-func (f *frameworkImpl) SignClusterState(ctx context.Context, pod *v1.Pod) fwk.PodSignature {
-	return framework.SignClusterState(ctx, f.clusterStateSignPlugins, pod)
+func (f *frameworkImpl) SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments) {
+	return framework.SignPodWithClusterState(ctx, f.clusterStateSignPlugins, pod)
 }
 
-func (f *frameworkImpl) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod) ([]framework.NamedPreScoreExtension, bool) {
-	return framework.NewBatchPreScoreExtensions(ctx, f.batchPreScorePlugins, state, pod)
+func (f *frameworkImpl) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) ([]framework.NamedPreScoreExtension, bool) {
+	return framework.NewBatchPreScoreExtensions(ctx, f.batchPreScorePlugins, state, pod, signed)
 }
 
 // RescorePluginRawScores re-runs one score plugin on the given nodes and replaces that plugin's

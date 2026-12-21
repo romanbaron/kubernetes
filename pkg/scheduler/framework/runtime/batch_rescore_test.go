@@ -38,20 +38,20 @@ type clusterStateHandle struct {
 	plugins []*fakeClusterStatePlugin
 }
 
-func (h clusterStateHandle) SignClusterState(ctx context.Context, pod *v1.Pod) fwk.PodSignature {
+func (h clusterStateHandle) SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments) {
 	plugins := make([]framework.ClusterStateSignPlugin, len(h.plugins))
 	for i, pl := range h.plugins {
 		plugins[i] = pl
 	}
-	return framework.SignClusterState(ctx, plugins, pod)
+	return framework.SignPodWithClusterState(ctx, plugins, pod)
 }
 
-func (h clusterStateHandle) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod) ([]framework.NamedPreScoreExtension, bool) {
+func (h clusterStateHandle) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) ([]framework.NamedPreScoreExtension, bool) {
 	plugins := make([]framework.BatchPreScorePlugin, len(h.plugins))
 	for i, pl := range h.plugins {
 		plugins[i] = pl
 	}
-	return framework.NewBatchPreScoreExtensions(ctx, plugins, state, pod)
+	return framework.NewBatchPreScoreExtensions(ctx, plugins, state, pod, signed)
 }
 
 // fakeClusterStatePlugin signs value as its cluster state; tests change value to change the
@@ -70,14 +70,14 @@ func (pl *fakeClusterStatePlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignF
 	return nil, nil
 }
 
-func (pl *fakeClusterStatePlugin) SignClusterState(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+func (pl *fakeClusterStatePlugin) SignPodWithClusterState(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	if pl.refuseSign {
 		return nil, fwk.NewStatus(fwk.Unschedulable, "refused")
 	}
 	return []fwk.SignFragment{{Key: pl.name, Value: pl.value}}, nil
 }
 
-func (pl *fakeClusterStatePlugin) NewBatchPreScoreExtension(context.Context, fwk.CycleState, *v1.Pod) (framework.BatchPreScoreExtension, bool) {
+func (pl *fakeClusterStatePlugin) NewBatchPreScoreExtension(context.Context, fwk.CycleState, *v1.Pod, framework.ClusterStateFragments) (framework.BatchPreScoreExtension, bool) {
 	return pl.ext, !pl.refuseExtend
 }
 

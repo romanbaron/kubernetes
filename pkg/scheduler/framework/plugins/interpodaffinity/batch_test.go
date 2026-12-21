@@ -43,15 +43,15 @@ func setupSignPlugin(ctx context.Context, t *testing.T, args *config.InterPodAff
 // clusterSignature signs pod's cluster state and fails the test if the plugin refuses.
 func clusterSignature(ctx context.Context, t *testing.T, p *InterPodAffinity, pod *v1.Pod) fwk.PodSignature {
 	t.Helper()
-	sig := framework.SignClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	sig, _ := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
 	if sig == nil {
 		t.Fatalf("pod %s %v: cluster state not signed", pod.Namespace, pod.Labels)
 	}
 	return sig
 }
 
-// TestSignClusterStateNamespaceScope checks which existing pods' terms count for a pod in ns1.
-func TestSignClusterStateNamespaceScope(t *testing.T) {
+// TestSignPodWithClusterStateNamespaceScope checks which existing pods' terms count for a pod in ns1.
+func TestSignPodWithClusterStateNamespaceScope(t *testing.T) {
 	node := st.MakeNode().Name("n1").Label(v1.LabelHostname, "n1").Obj()
 	podWithTerm := func(ns, key string, namespaces []string, nsSelector *metav1.LabelSelector) *v1.Pod {
 		p := st.MakePod().Name("e-" + key).Namespace(ns).Node("n1").Obj()
@@ -103,7 +103,7 @@ func TestSignClusterStateNamespaceScope(t *testing.T) {
 	}
 }
 
-func TestSignClusterState(t *testing.T) {
+func TestSignPodWithClusterState(t *testing.T) {
 	node := st.MakeNode().Name("n1").Label(v1.LabelHostname, "n1").Label(v1.LabelTopologyZone, "z1").Obj()
 	// Terms default to their own pod's namespace.
 	withTerms := []*v1.Pod{
@@ -111,6 +111,8 @@ func TestSignClusterState(t *testing.T) {
 		st.MakePod().Name("e2").Namespace("ns1").Node("n1").PodAntiAffinityIn("app", v1.LabelHostname, []string{"db"}, st.PodAntiAffinityWithRequiredReq).Obj(),
 		// Only covers ns2, so it doesn't matter to pods in ns1.
 		st.MakePod().Name("e3").Namespace("ns2").Node("n1").PodAntiAffinityExists("team", v1.LabelTopologyZone, st.PodAntiAffinityWithPreferredReq).Obj(),
+		st.MakePod().Name("e4").Namespace("ns1").Node("n1").PodAffinityExists("role", v1.LabelTopologyZone, st.PodAffinityWithRequiredReq).Obj(),
+		st.MakePod().Name("e5").Namespace("ns1").Node("n1").PodAntiAffinityExists("rack", v1.LabelHostname, st.PodAntiAffinityWithPreferredReq).Obj(),
 	}
 	pod := func(ns string, labels map[string]string) *v1.Pod {
 		return st.MakePod().Name("p").Namespace(ns).Labels(labels).Obj()
@@ -118,13 +120,12 @@ func TestSignClusterState(t *testing.T) {
 	first := pod("ns1", map[string]string{"tier": "a", "app": "web", "index": "0", "team": "x"})
 
 	tests := []struct {
-		name         string
-		args         config.InterPodAffinityArgs
-		existing     []*v1.Pod
-		first        *v1.Pod
-		equal        []*v1.Pod
-		different    []*v1.Pod
-		wantNoFields bool
+		name      string
+		args      config.InterPodAffinityArgs
+		existing  []*v1.Pod
+		first     *v1.Pod
+		equal     []*v1.Pod
+		different []*v1.Pod
 	}{
 		{
 			name:     "labels compared only on keys existing terms use",
@@ -137,6 +138,8 @@ func TestSignClusterState(t *testing.T) {
 				pod("ns1", map[string]string{"tier": "b", "app": "web", "index": "0"}),
 				pod("ns1", map[string]string{"app": "web", "index": "0"}),
 				pod("ns1", map[string]string{"tier": "a", "app": "db"}),
+				pod("ns1", map[string]string{"tier": "a", "app": "web", "index": "0", "team": "x", "role": "r"}),
+				pod("ns1", map[string]string{"tier": "a", "app": "web", "index": "0", "team": "x", "rack": "r"}),
 			},
 		},
 		{
@@ -152,12 +155,31 @@ func TestSignClusterState(t *testing.T) {
 			equal: []*v1.Pod{pod("ns1", map[string]string{"anything": "else"})},
 		},
 		{
-			name:         "existing pods' preferred terms ignored by config",
-			args:         config.InterPodAffinityArgs{IgnorePreferredTermsOfExistingPods: true},
-			existing:     withTerms,
-			first:        first,
-			equal:        []*v1.Pod{pod("ns1", map[string]string{"tier": "b"})},
-			wantNoFields: true,
+			// Score is skipped, but Filter still checks existing pods' required anti-affinity.
+			name:     "existing pods' preferred terms ignored by config",
+			args:     config.InterPodAffinityArgs{IgnorePreferredTermsOfExistingPods: true},
+			existing: withTerms,
+			first:    first,
+			equal: []*v1.Pod{
+				// Preferred affinity and anti-affinity, and required affinity: Score only.
+				pod("ns1", map[string]string{"tier": "b", "app": "web"}),
+				pod("ns1", map[string]string{"tier": "a", "app": "web", "rack": "r"}),
+				pod("ns1", map[string]string{"tier": "a", "app": "web", "role": "r"}),
+			},
+			different: []*v1.Pod{
+				pod("ns1", map[string]string{"tier": "a", "app": "db"}),
+				pod("ns1", map[string]string{"tier": "a"}),
+			},
+		},
+		{
+			name:  "existing pods' preferred terms ignored by config, no required anti-affinity",
+			args:  config.InterPodAffinityArgs{IgnorePreferredTermsOfExistingPods: true},
+			first: first,
+			existing: []*v1.Pod{
+				st.MakePod().Name("e1").Namespace("ns1").Node("n1").PodAffinityExists("tier", v1.LabelTopologyZone, st.PodAffinityWithPreferredReq).Obj(),
+				st.MakePod().Name("e4").Namespace("ns1").Node("n1").PodAffinityExists("role", v1.LabelTopologyZone, st.PodAffinityWithRequiredReq).Obj(),
+			},
+			equal: []*v1.Pod{pod("ns1", map[string]string{"tier": "b", "role": "r"})},
 		},
 	}
 	for _, tt := range tests {
@@ -167,12 +189,8 @@ func TestSignClusterState(t *testing.T) {
 			defer cancel()
 			p := setupSignPlugin(ctx, t, &tt.args, cache.NewSnapshot(tt.existing, []*v1.Node{node}))
 
-			fragments, status := p.SignClusterState(ctx, tt.first)
-			if !status.IsSuccess() {
-				t.Fatalf("SignClusterState: %v", status)
-			}
-			if got := len(fragments) == 0; got != tt.wantNoFields {
-				t.Fatalf("no fragments: got %v, want %v", got, tt.wantNoFields)
+			if _, status := p.SignPodWithClusterState(ctx, tt.first); !status.IsSuccess() {
+				t.Fatalf("SignPodWithClusterState: %v", status)
 			}
 			want := clusterSignature(ctx, t, p, tt.first)
 			if again := clusterSignature(ctx, t, p, tt.first); !bytes.Equal(again, want) {
@@ -192,15 +210,17 @@ func TestSignClusterState(t *testing.T) {
 	}
 }
 
-// TestSignClusterStateWithoutIndex checks that a lister without the affinity label key index
+// TestSignPodWithClusterStateWithoutIndex checks that a lister without the affinity label key index
 // leaves pods unsigned rather than walking every pod with affinity terms.
-func TestSignClusterStateWithoutIndex(t *testing.T) {
+func TestSignPodWithClusterStateWithoutIndex(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	snapshot := cache.NewSnapshot(nil, []*v1.Node{st.MakeNode().Name("n1").Obj()})
-	p := setupSignPlugin(ctx, t, &config.InterPodAffinityArgs{}, struct{ fwk.SharedLister }{snapshot})
-	if _, status := p.SignClusterState(ctx, st.MakePod().Name("p").Namespace("ns1").Obj()); status.IsSuccess() {
-		t.Error("want the pod refused without the index")
+	for _, ignorePreferred := range []bool{false, true} {
+		p := setupSignPlugin(ctx, t, &config.InterPodAffinityArgs{IgnorePreferredTermsOfExistingPods: ignorePreferred}, struct{ fwk.SharedLister }{snapshot})
+		if _, status := p.SignPodWithClusterState(ctx, st.MakePod().Name("p").Namespace("ns1").Obj()); status.IsSuccess() {
+			t.Errorf("IgnorePreferredTermsOfExistingPods=%v: want the pod refused without the index", ignorePreferred)
+		}
 	}
 }
