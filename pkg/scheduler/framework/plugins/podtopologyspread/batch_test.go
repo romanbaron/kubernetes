@@ -90,7 +90,7 @@ func fullSignature(ctx context.Context, t *testing.T, p *PodTopologySpread, pod 
 	if !status.IsSuccess() {
 		return nil
 	}
-	cluster, _ := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	cluster, _ := framework.SignPodWithClusterState(ctx, []fwk.ClusterStateSignPlugin{p}, pod)
 	if cluster == nil {
 		return nil
 	}
@@ -108,7 +108,7 @@ func fullSignature(ctx context.Context, t *testing.T, p *PodTopologySpread, pod 
 // way the runtime does when it creates a batch.
 func newExtension(ctx context.Context, t *testing.T, p *PodTopologySpread, state fwk.CycleState, pod *v1.Pod) (framework.BatchPreScoreExtension, bool) {
 	t.Helper()
-	sig, signed := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	sig, signed := framework.SignPodWithClusterState(ctx, []fwk.ClusterStateSignPlugin{p}, pod)
 	if sig == nil {
 		t.Fatalf("the cluster state of pod %s/%s wasn't signed", pod.Namespace, pod.Name)
 	}
@@ -612,7 +612,7 @@ func TestNewBatchPreScoreExtensionUsesSignedSelector(t *testing.T) {
 			setServices(t, p, tt.atPreScore...)
 			state := scoreFirstPod(ctx, t, p, first)
 			setServices(t, p, tt.atSign...)
-			sig, signed := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, first)
+			sig, signed := framework.SignPodWithClusterState(ctx, []fwk.ClusterStateSignPlugin{p}, first)
 			if sig == nil {
 				t.Fatal("the first pod's cluster state wasn't signed")
 			}

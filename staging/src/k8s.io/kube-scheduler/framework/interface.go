@@ -797,8 +797,8 @@ type PodSignature []byte
 //
 // A signature must be derived from the pod alone, because it is computed when the pod is queued and
 // cluster state can change before the pod is scheduled. A plugin whose answer to "would these two pods
-// be treated the same?" also depends on cluster state must refuse to sign such pods (in-tree plugins
-// sign that cluster state in kube-scheduler's internal cluster-state signature instead). The framework always adds the pod's
+// be treated the same?" also depends on cluster state must either refuse to sign such pods or
+// implement ClusterStateSignPlugin to sign that cluster state separately. The framework always adds the pod's
 // scheduler name and namespace to the signature, so plugins don't need to sign them.
 //
 // If an enabled plugin that does Scoring, Prescoring, Filtering or Prefiltering does not implement this interface we will turn off batching for all pods.
@@ -817,6 +817,20 @@ type SignPlugin interface {
 	//     proceeds with scheduling this pod without opportunistic batching optimization like Unschedulable,
 	//     but just report errors to logs.
 	SignPod(ctx context.Context, pod *v1.Pod) ([]SignFragment, *Status)
+}
+
+// ClusterStateSignPlugin is implemented by sign plugins whose treatment of a pod also depends on
+// cluster state, such as which Services select it or which label keys existing pods' affinity
+// terms use. Two pods are interchangeable only if both their pod signatures and their cluster-state
+// signatures are equal.
+type ClusterStateSignPlugin interface {
+	SignPlugin
+	// SignPodWithClusterState returns the cluster facts that decide how the plugin treats pod,
+	// read from the scheduler's snapshot and listers at the time of the call. Because cluster
+	// state can change while a pod waits in the queue, results must not be cached on the pod.
+	// It must be cheap: no walks over all nodes or pods. A non-success status means the pod
+	// can't be compared with others.
+	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) ([]SignFragment, *Status)
 }
 
 // GeneratePlacementsResult represents the result of the PlacementGeneratePlugin.

@@ -25,28 +25,6 @@ import (
 	fwk "k8s.io/kube-scheduler/framework"
 )
 
-// ClusterStateSignPlugin is implemented by sign plugins whose treatment of a pod also depends on
-// cluster state, such as which Services select it or which label keys existing pods' affinity
-// terms use. Two pods are interchangeable only if both their pod signatures and their cluster-state
-// signatures are equal.
-//
-// The interface is internal to kube-scheduler while its shape settles, in particular for placement
-// caching (#142726); it may move to k8s.io/kube-scheduler/framework later.
-type ClusterStateSignPlugin interface {
-	fwk.SignPlugin
-	// SignPodWithClusterState returns the cluster facts that decide how the plugin treats pod, read from
-	// the scheduler's snapshot and listers at the time of the call. Results are only comparable
-	// when computed against the same cluster state, so they must not be cached with the pod. It
-	// must be cheap: no walks over all nodes or pods. A non-success status means the pod can't be
-	// compared with others.
-	//
-	// A cluster change between signing a pod and scoring it, such as a Service created in between,
-	// can leave the signature and the plugin's scores disagreeing for that pod. As with other
-	// cluster changes during a batch, that only skews scores, and the hinted node is always
-	// filtered again.
-	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status)
-}
-
 // ClusterStateFragments are the cluster-state fragment values by key that a cluster-state
 // signature was built from.
 type ClusterStateFragments map[string]any
@@ -55,7 +33,7 @@ type ClusterStateFragments map[string]any
 // signature if a plugin can't sign the pod, and an empty, non-nil signature if there are no
 // plugins. It also returns the fragments the signature was built from, so that a batch can be
 // validated against exactly the cluster state it is keyed by (see BatchPreScorePlugin).
-func SignPodWithClusterState(ctx context.Context, plugins []ClusterStateSignPlugin, pod *v1.Pod) (fwk.PodSignature, ClusterStateFragments) {
+func SignPodWithClusterState(ctx context.Context, plugins []fwk.ClusterStateSignPlugin, pod *v1.Pod) (fwk.PodSignature, ClusterStateFragments) {
 	if len(plugins) == 0 {
 		return fwk.PodSignature{}, ClusterStateFragments{}
 	}

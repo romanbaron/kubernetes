@@ -39,7 +39,7 @@ type clusterStateHandle struct {
 }
 
 func (h clusterStateHandle) SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments) {
-	plugins := make([]framework.ClusterStateSignPlugin, len(h.plugins))
+	plugins := make([]fwk.ClusterStateSignPlugin, len(h.plugins))
 	for i, pl := range h.plugins {
 		plugins[i] = pl
 	}

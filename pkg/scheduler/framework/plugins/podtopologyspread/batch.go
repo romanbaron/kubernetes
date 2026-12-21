@@ -30,8 +30,8 @@ import (
 )
 
 var (
-	_ framework.ClusterStateSignPlugin = &PodTopologySpread{}
-	_ framework.BatchPreScorePlugin    = &PodTopologySpread{}
+	_ fwk.ClusterStateSignPlugin    = &PodTopologySpread{}
+	_ framework.BatchPreScorePlugin = &PodTopologySpread{}
 )
 
 const defaultSelectorSignerName = "PodTopologySpread.DefaultSelector"

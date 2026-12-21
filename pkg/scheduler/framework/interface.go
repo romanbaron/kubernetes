@@ -453,7 +453,7 @@ type Framework interface {
 	// signatures and their cluster-state signatures, computed against the same cluster state, are
 	// equal; any cache keyed by pod signatures must compare both. It returns nil if the pod can't
 	// be signed. It also returns the fragments the signature was built from. See
-	// ClusterStateSignPlugin.
+	// fwk.ClusterStateSignPlugin.
 	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, ClusterStateFragments)
 
 	// NewBatchPreScoreExtensions builds the PreScore extensions for a batch started by pod, from

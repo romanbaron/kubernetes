@@ -77,7 +77,7 @@ type frameworkImpl struct {
 	postBindPlugins           []fwk.PostBindPlugin
 	permitPlugins             []fwk.PermitPlugin
 	batchablePlugins          []fwk.SignPlugin
-	clusterStateSignPlugins   []framework.ClusterStateSignPlugin
+	clusterStateSignPlugins   []fwk.ClusterStateSignPlugin
 	batchPreScorePlugins      []framework.BatchPreScorePlugin
 	podGroupPostFilterPlugins []fwk.PodGroupPostFilterPlugin
 	rankNodesPlugins          []framework.RankNodesPlugin
@@ -1015,7 +1015,7 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 			if _, implements := pl.(fwk.SignPlugin); implements {
 				f.batchablePlugins = append(f.batchablePlugins, pl.(fwk.SignPlugin))
 				plugins[pl.Name()] = pl.(fwk.SignPlugin)
-				if cp, ok := pl.(framework.ClusterStateSignPlugin); ok {
+				if cp, ok := pl.(fwk.ClusterStateSignPlugin); ok {
 					f.clusterStateSignPlugins = append(f.clusterStateSignPlugins, cp)
 				}
 				if pp, ok := pl.(framework.BatchPreScorePlugin); ok {

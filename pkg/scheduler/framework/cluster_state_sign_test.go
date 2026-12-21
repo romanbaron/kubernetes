@@ -59,7 +59,7 @@ func (nopPreScoreExtension) WritePreScoreState(fwk.CycleState)             {}
 func TestSignPodWithClusterState(t *testing.T) {
 	tests := []struct {
 		name    string
-		plugins []ClusterStateSignPlugin
+		plugins []fwk.ClusterStateSignPlugin
 		want    fwk.PodSignature
 	}{
 		{
@@ -68,7 +68,7 @@ func TestSignPodWithClusterState(t *testing.T) {
 		},
 		{
 			name: "fragments of all plugins, keys sorted",
-			plugins: []ClusterStateSignPlugin{
+			plugins: []fwk.ClusterStateSignPlugin{
 				&fakeClusterStatePlugin{name: "b", fragments: []fwk.SignFragment{{Key: "b.key", Value: "x"}}},
 				&fakeClusterStatePlugin{name: "a", fragments: []fwk.SignFragment{{Key: "a.key", Value: map[string]*string{"k": nil}}}},
 				&fakeClusterStatePlugin{name: "none"},
@@ -77,7 +77,7 @@ func TestSignPodWithClusterState(t *testing.T) {
 		},
 		{
 			name: "one refusing plugin: no signature",
-			plugins: []ClusterStateSignPlugin{
+			plugins: []fwk.ClusterStateSignPlugin{
 				&fakeClusterStatePlugin{name: "a", fragments: []fwk.SignFragment{{Key: "a.key", Value: "x"}}},
 				&fakeClusterStatePlugin{name: "refuser", refuse: true},
 			},

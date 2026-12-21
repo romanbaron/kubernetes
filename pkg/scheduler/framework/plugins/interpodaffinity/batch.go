@@ -25,7 +25,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
-var _ framework.ClusterStateSignPlugin = &InterPodAffinity{}
+var _ fwk.ClusterStateSignPlugin = &InterPodAffinity{}
 
 const existingTermLabelsSignerName = "InterPodAffinity.ExistingTermLabels"
 

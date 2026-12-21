@@ -43,7 +43,7 @@ func setupSignPlugin(ctx context.Context, t *testing.T, args *config.InterPodAff
 // clusterSignature signs pod's cluster state and fails the test if the plugin refuses.
 func clusterSignature(ctx context.Context, t *testing.T, p *InterPodAffinity, pod *v1.Pod) fwk.PodSignature {
 	t.Helper()
-	sig, _ := framework.SignPodWithClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	sig, _ := framework.SignPodWithClusterState(ctx, []fwk.ClusterStateSignPlugin{p}, pod)
 	if sig == nil {
 		t.Fatalf("pod %s %v: cluster state not signed", pod.Namespace, pod.Labels)
 	}
