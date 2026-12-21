@@ -3610,6 +3610,8 @@ func TestPodTopoSignatures(t *testing.T) {
 					{TopologyKey: "zone", WhenUnsatisfiable: v1.ScheduleAnyway, MatchLabelKeys: []string{"hash", "missing"}},
 				}},
 				{Key: matchLabelKeysValuesSignerName, Value: map[string]string{"hash": "h1"}},
+				{Key: fwk.NodeAffinitySignerName},
+				{Key: fwk.NodeSelectorSignerName, Value: map[string]string(nil)},
 			},
 			scheduleable: true,
 		},
@@ -3621,6 +3623,10 @@ func TestPodTopoSignatures(t *testing.T) {
 			},
 			config: config.PodTopologySpreadArgs{
 				DefaultingType: "System",
+			},
+			expectedSignature: []fwk.SignFragment{
+				{Key: fwk.NodeAffinitySignerName},
+				{Key: fwk.NodeSelectorSignerName, Value: map[string]string(nil)},
 			},
 			scheduleable: true,
 		},
