@@ -17,12 +17,14 @@ limitations under the License.
 package interpodaffinity
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2/ktesting"
+	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/backend/cache"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
@@ -32,8 +34,24 @@ import (
 	st "k8s.io/kubernetes/pkg/scheduler/testing"
 )
 
-// TestNewBatchCheckNamespaceScope checks which existing pods' terms count for a pod in ns1.
-func TestNewBatchCheckNamespaceScope(t *testing.T) {
+func setupSignPlugin(ctx context.Context, t *testing.T, args *config.InterPodAffinityArgs, lister fwk.SharedLister) *InterPodAffinity {
+	t.Helper()
+	pl := plugintesting.SetupPluginWithInformers(ctx, t, schedruntime.FactoryAdapter(feature.Features{}, New), args, lister, namespaces)
+	return pl.(*InterPodAffinity)
+}
+
+// clusterSignature signs pod's cluster state and fails the test if the plugin refuses.
+func clusterSignature(ctx context.Context, t *testing.T, p *InterPodAffinity, pod *v1.Pod) fwk.PodSignature {
+	t.Helper()
+	sig := framework.SignClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	if sig == nil {
+		t.Fatalf("pod %s %v: cluster state not signed", pod.Namespace, pod.Labels)
+	}
+	return sig
+}
+
+// TestSignClusterStateNamespaceScope checks which existing pods' terms count for a pod in ns1.
+func TestSignClusterStateNamespaceScope(t *testing.T) {
 	node := st.MakeNode().Name("n1").Label(v1.LabelHostname, "n1").Obj()
 	podWithTerm := func(ns, key string, namespaces []string, nsSelector *metav1.LabelSelector) *v1.Pod {
 		p := st.MakePod().Name("e-" + key).Namespace(ns).Node("n1").Obj()
@@ -63,12 +81,8 @@ func TestNewBatchCheckNamespaceScope(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	snapshot := cache.NewSnapshot(existing, []*v1.Node{node})
-	pl := plugintesting.SetupPluginWithInformers(ctx, t, schedruntime.FactoryAdapter(feature.Features{}, New), &config.InterPodAffinityArgs{}, snapshot, namespaces)
-	check, ok := pl.(*InterPodAffinity).NewBatchCheck(ctx, framework.NewCycleState(), first)
-	if !ok {
-		t.Fatal("NewBatchCheck refused the pod")
-	}
+	p := setupSignPlugin(ctx, t, &config.InterPodAffinityArgs{}, cache.NewSnapshot(existing, []*v1.Node{node}))
+	want := clusterSignature(ctx, t, p, first)
 
 	for key, counted := range map[string]bool{
 		// The term only covers ns2.
@@ -83,13 +97,13 @@ func TestNewBatchCheckNamespaceScope(t *testing.T) {
 		if key == "own-namespace" {
 			other.Labels[key] = "changed"
 		}
-		if got := !check.Compatible(ctx, nil, other); got != counted {
+		if got := !bytes.Equal(clusterSignature(ctx, t, p, other), want); got != counted {
 			t.Errorf("key %q: counted %v, want %v", key, got, counted)
 		}
 	}
 }
 
-func TestNewBatchCheck(t *testing.T) {
+func TestSignClusterState(t *testing.T) {
 	node := st.MakeNode().Name("n1").Label(v1.LabelHostname, "n1").Label(v1.LabelTopologyZone, "z1").Obj()
 	// Terms default to their own pod's namespace.
 	withTerms := []*v1.Pod{
@@ -108,42 +122,42 @@ func TestNewBatchCheck(t *testing.T) {
 		args         config.InterPodAffinityArgs
 		existing     []*v1.Pod
 		first        *v1.Pod
-		wantNoCheck  bool
-		compatible   []*v1.Pod
-		incompatible []*v1.Pod
+		equal        []*v1.Pod
+		different    []*v1.Pod
+		wantNoFields bool
 	}{
 		{
 			name:     "labels compared only on keys existing terms use",
 			existing: withTerms,
 			first:    first,
-			compatible: []*v1.Pod{
+			equal: []*v1.Pod{
 				pod("ns1", map[string]string{"tier": "a", "app": "web", "index": "1", "team": "y"}),
 			},
-			incompatible: []*v1.Pod{
+			different: []*v1.Pod{
 				pod("ns1", map[string]string{"tier": "b", "app": "web", "index": "0"}),
 				pod("ns1", map[string]string{"app": "web", "index": "0"}),
 				pod("ns1", map[string]string{"tier": "a", "app": "db"}),
 			},
 		},
 		{
-			name:         "absent and empty labels differ",
+			name:      "absent and empty labels differ",
+			existing:  withTerms,
+			first:     pod("ns1", map[string]string{"app": "web"}),
+			equal:     []*v1.Pod{pod("ns1", map[string]string{"app": "web", "index": "3"})},
+			different: []*v1.Pod{pod("ns1", map[string]string{"app": "web", "tier": ""})},
+		},
+		{
+			name:  "no existing terms: labels don't matter",
+			first: first,
+			equal: []*v1.Pod{pod("ns1", map[string]string{"anything": "else"})},
+		},
+		{
+			name:         "existing pods' preferred terms ignored by config",
+			args:         config.InterPodAffinityArgs{IgnorePreferredTermsOfExistingPods: true},
 			existing:     withTerms,
-			first:        pod("ns1", map[string]string{"app": "web"}),
-			compatible:   []*v1.Pod{pod("ns1", map[string]string{"app": "web", "index": "3"})},
-			incompatible: []*v1.Pod{pod("ns1", map[string]string{"app": "web", "tier": ""})},
-		},
-		{
-			name:         "no existing terms: labels don't matter",
 			first:        first,
-			compatible:   []*v1.Pod{pod("ns1", map[string]string{"anything": "else"})},
-			incompatible: nil,
-		},
-		{
-			name:        "existing pods' preferred terms ignored by config",
-			args:        config.InterPodAffinityArgs{IgnorePreferredTermsOfExistingPods: true},
-			existing:    withTerms,
-			first:       first,
-			wantNoCheck: true,
+			equal:        []*v1.Pod{pod("ns1", map[string]string{"tier": "b"})},
+			wantNoFields: true,
 		},
 	}
 	for _, tt := range tests {
@@ -151,33 +165,42 @@ func TestNewBatchCheck(t *testing.T) {
 			_, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
-			snapshot := cache.NewSnapshot(tt.existing, []*v1.Node{node})
-			pl := plugintesting.SetupPluginWithInformers(ctx, t, schedruntime.FactoryAdapter(feature.Features{}, New), &tt.args, snapshot, namespaces)
-			p := pl.(*InterPodAffinity)
+			p := setupSignPlugin(ctx, t, &tt.args, cache.NewSnapshot(tt.existing, []*v1.Node{node}))
 
-			check, ok := p.NewBatchCheck(ctx, framework.NewCycleState(), tt.first)
-			if !ok {
-				t.Fatal("NewBatchCheck refused the pod")
+			fragments, status := p.SignClusterState(ctx, tt.first)
+			if !status.IsSuccess() {
+				t.Fatalf("SignClusterState: %v", status)
 			}
-			if got := check == nil; got != tt.wantNoCheck {
-				t.Fatalf("no check: got %v, want %v", got, tt.wantNoCheck)
+			if got := len(fragments) == 0; got != tt.wantNoFields {
+				t.Fatalf("no fragments: got %v, want %v", got, tt.wantNoFields)
 			}
-			if tt.wantNoCheck {
-				return
+			want := clusterSignature(ctx, t, p, tt.first)
+			if again := clusterSignature(ctx, t, p, tt.first); !bytes.Equal(again, want) {
+				t.Errorf("signing the same pod twice: %s, then %s", want, again)
 			}
-			if !check.Compatible(ctx, nil, tt.first) {
-				t.Error("the first pod must be compatible with its own check")
-			}
-			for _, p := range tt.compatible {
-				if !check.Compatible(ctx, nil, p) {
-					t.Errorf("pod %s %v: want compatible", p.Namespace, p.Labels)
+			for _, p2 := range tt.equal {
+				if got := clusterSignature(ctx, t, p, p2); !bytes.Equal(got, want) {
+					t.Errorf("pod %s %v: got %s, want %s", p2.Namespace, p2.Labels, got, want)
 				}
 			}
-			for _, p := range tt.incompatible {
-				if check.Compatible(ctx, nil, p) {
-					t.Errorf("pod %s %v: want incompatible", p.Namespace, p.Labels)
+			for _, p2 := range tt.different {
+				if got := clusterSignature(ctx, t, p, p2); bytes.Equal(got, want) {
+					t.Errorf("pod %s %v: signature %s must differ from the first pod's", p2.Namespace, p2.Labels, got)
 				}
 			}
 		})
+	}
+}
+
+// TestSignClusterStateWithoutIndex checks that a lister without the affinity label key index
+// leaves pods unsigned rather than walking every pod with affinity terms.
+func TestSignClusterStateWithoutIndex(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	snapshot := cache.NewSnapshot(nil, []*v1.Node{st.MakeNode().Name("n1").Obj()})
+	p := setupSignPlugin(ctx, t, &config.InterPodAffinityArgs{}, struct{ fwk.SharedLister }{snapshot})
+	if _, status := p.SignClusterState(ctx, st.MakePod().Name("p").Namespace("ns1").Obj()); status.IsSuccess() {
+		t.Error("want the pod refused without the index")
 	}
 }

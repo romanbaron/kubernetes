@@ -17,7 +17,9 @@ limitations under the License.
 package podtopologyspread
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -77,7 +79,29 @@ func scoreFirstPod(ctx context.Context, t *testing.T, p *PodTopologySpread, pod 
 	return state
 }
 
-func TestNewBatchCheck(t *testing.T) {
+// fullSignature combines the plugin's pod and cluster-state fragments, as the framework compares
+// them. It returns nil if either refuses the pod.
+func fullSignature(ctx context.Context, t *testing.T, p *PodTopologySpread, pod *v1.Pod) []byte {
+	t.Helper()
+	podFragments, status := p.SignPod(ctx, pod)
+	if !status.IsSuccess() {
+		return nil
+	}
+	cluster := framework.SignClusterState(ctx, []framework.ClusterStateSignPlugin{p}, pod)
+	if cluster == nil {
+		return nil
+	}
+	b, err := json.Marshal(struct {
+		Pod     []fwk.SignFragment
+		Cluster json.RawMessage
+	}{podFragments, json.RawMessage(cluster)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSignClusterState(t *testing.T) {
 	spreadByZone := v1.TopologySpreadConstraint{
 		MaxSkew:           1,
 		TopologyKey:       v1.LabelTopologyZone,
@@ -88,23 +112,129 @@ func TestNewBatchCheck(t *testing.T) {
 		p.Spec.TopologySpreadConstraints = []v1.TopologySpreadConstraint{spreadByZone}
 		return p
 	}
+	doNotScheduleDefaults := config.PodTopologySpreadArgs{
+		DefaultingType: config.ListDefaulting,
+		DefaultConstraints: []v1.TopologySpreadConstraint{
+			{MaxSkew: 1, TopologyKey: v1.LabelTopologyZone, WhenUnsatisfiable: v1.DoNotSchedule},
+		},
+	}
 	tests := []struct {
-		name          string
-		args          config.PodTopologySpreadArgs
-		objs          []runtime.Object
-		pod           *v1.Pod
-		wantRefused   bool
-		wantNoCheck   bool
-		wantExtension bool
-		compatible    []*v1.Pod
-		incompatible  []*v1.Pod
+		name         string
+		args         config.PodTopologySpreadArgs
+		objs         []runtime.Object
+		pod          *v1.Pod
+		wantRefused  bool
+		wantFragment bool
+		equal        []*v1.Pod
+		different    []*v1.Pod
 	}{
 		{
 			name:         "system defaults, nothing selects the pod",
 			args:         config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
 			pod:          webPod("p1", "ns1"),
-			compatible:   []*v1.Pod{webPod("p2", "ns1")},
-			incompatible: []*v1.Pod{withConstraint(webPod("p4", "ns1"))},
+			wantFragment: true,
+			equal:        []*v1.Pod{webPod("p2", "ns1")},
+			different:    []*v1.Pod{withConstraint(webPod("p4", "ns1"))},
+		},
+		{
+			name:         "system defaults, a Service selects the pod",
+			args:         config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+			objs:         []runtime.Object{webService("ns1")},
+			pod:          webPod("p1", "ns1"),
+			wantFragment: true,
+			equal:        []*v1.Pod{webPod("p2", "ns1")},
+			different: []*v1.Pod{
+				st.MakePod().Name("p4").Namespace("ns1").Label("app", "other").Obj(),
+				withConstraint(webPod("p5", "ns1")),
+			},
+		},
+		{
+			name:      "explicit ScheduleAnyway constraint",
+			args:      config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+			objs:      []runtime.Object{webService("ns1")},
+			pod:       withConstraint(webPod("p1", "ns1")),
+			equal:     []*v1.Pod{withConstraint(webPod("p2", "ns1"))},
+			different: []*v1.Pod{webPod("p3", "ns1")},
+		},
+		{
+			name:        "DoNotSchedule default constraints apply",
+			args:        doNotScheduleDefaults,
+			objs:        []runtime.Object{webService("ns1")},
+			pod:         webPod("p1", "ns1"),
+			wantRefused: true,
+		},
+		{
+			name:         "DoNotSchedule default constraints, nothing selects the pod",
+			args:         doNotScheduleDefaults,
+			pod:          webPod("p1", "ns1"),
+			wantFragment: true,
+			equal:        []*v1.Pod{webPod("p2", "ns1")},
+		},
+		{
+			name:  "no default constraints configured",
+			args:  config.PodTopologySpreadArgs{DefaultingType: config.ListDefaulting},
+			objs:  []runtime.Object{webService("ns1")},
+			pod:   webPod("p1", "ns1"),
+			equal: []*v1.Pod{st.MakePod().Name("p2").Namespace("ns1").Label("app", "other").Obj()},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &tt.args, cache.NewSnapshot(nil, batchTestNodes()), tt.objs)
+			p := pl.(*PodTopologySpread)
+
+			fragments, status := p.SignClusterState(ctx, tt.pod)
+			if got := !status.IsSuccess(); got != tt.wantRefused {
+				t.Fatalf("refused: got %v (%v), want %v", got, status, tt.wantRefused)
+			}
+			if tt.wantRefused {
+				return
+			}
+			if got := len(fragments) > 0; got != tt.wantFragment {
+				t.Errorf("fragment: got %v, want %v", fragments, tt.wantFragment)
+			}
+			want := fullSignature(ctx, t, p, tt.pod)
+			if want == nil {
+				t.Fatal("the first pod wasn't signed")
+			}
+			if again := fullSignature(ctx, t, p, tt.pod); !bytes.Equal(again, want) {
+				t.Errorf("signing the same pod twice: %s, then %s", want, again)
+			}
+			for _, pod := range tt.equal {
+				if got := fullSignature(ctx, t, p, pod); !bytes.Equal(got, want) {
+					t.Errorf("pod %s/%s: got %s, want %s", pod.Namespace, pod.Name, got, want)
+				}
+			}
+			for _, pod := range tt.different {
+				if got := fullSignature(ctx, t, p, pod); bytes.Equal(got, want) {
+					t.Errorf("pod %s/%s: signature %s must differ from the first pod's", pod.Namespace, pod.Name, got)
+				}
+			}
+		})
+	}
+}
+
+func TestNewBatchPreScoreExtension(t *testing.T) {
+	spreadByZone := v1.TopologySpreadConstraint{
+		MaxSkew:           1,
+		TopologyKey:       v1.LabelTopologyZone,
+		WhenUnsatisfiable: v1.ScheduleAnyway,
+		LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+	}
+	tests := []struct {
+		name          string
+		args          config.PodTopologySpreadArgs
+		objs          []runtime.Object
+		pod           *v1.Pod
+		wantExtension bool
+	}{
+		{
+			name: "system defaults, nothing selects the pod",
+			args: config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+			pod:  webPod("p1", "ns1"),
 		},
 		{
 			name:          "system defaults, a Service selects the pod",
@@ -112,37 +242,22 @@ func TestNewBatchCheck(t *testing.T) {
 			objs:          []runtime.Object{webService("ns1")},
 			pod:           webPod("p1", "ns1"),
 			wantExtension: true,
-			compatible:    []*v1.Pod{webPod("p2", "ns1")},
-			incompatible: []*v1.Pod{
-				st.MakePod().Name("p4").Namespace("ns1").Label("app", "other").Obj(),
-				withConstraint(webPod("p5", "ns1")),
-			},
 		},
 		{
-			name:          "explicit ScheduleAnyway constraint",
-			args:          config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
-			pod:           withConstraint(webPod("p1", "ns1")),
+			name: "explicit ScheduleAnyway constraint",
+			args: config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+			pod: func() *v1.Pod {
+				p := webPod("p1", "ns1")
+				p.Spec.TopologySpreadConstraints = []v1.TopologySpreadConstraint{spreadByZone}
+				return p
+			}(),
 			wantExtension: true,
-			compatible:    []*v1.Pod{withConstraint(webPod("p2", "ns1"))},
-			incompatible:  []*v1.Pod{webPod("p3", "ns1")},
 		},
 		{
-			name: "DoNotSchedule default constraints apply",
-			args: config.PodTopologySpreadArgs{
-				DefaultingType: config.ListDefaulting,
-				DefaultConstraints: []v1.TopologySpreadConstraint{
-					{MaxSkew: 1, TopologyKey: v1.LabelTopologyZone, WhenUnsatisfiable: v1.DoNotSchedule},
-				},
-			},
-			objs:        []runtime.Object{webService("ns1")},
-			pod:         webPod("p1", "ns1"),
-			wantRefused: true,
-		},
-		{
-			name:        "no default constraints configured",
-			args:        config.PodTopologySpreadArgs{DefaultingType: config.ListDefaulting},
-			pod:         webPod("p1", "ns1"),
-			wantNoCheck: true,
+			name: "no default constraints configured",
+			args: config.PodTopologySpreadArgs{DefaultingType: config.ListDefaulting},
+			objs: []runtime.Object{webService("ns1")},
+			pod:  webPod("p1", "ns1"),
 		},
 	}
 	for _, tt := range tests {
@@ -154,35 +269,12 @@ func TestNewBatchCheck(t *testing.T) {
 			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &tt.args, cache.NewSnapshot(existing, batchTestNodes()), tt.objs)
 			p := pl.(*PodTopologySpread)
 
-			state := scoreFirstPod(ctx, t, p, tt.pod)
-			check, ok := p.NewBatchCheck(ctx, state, tt.pod)
-			if got := !ok; got != tt.wantRefused {
-				t.Fatalf("refused: got %v, want %v", got, tt.wantRefused)
+			ext, ok := p.NewBatchPreScoreExtension(ctx, scoreFirstPod(ctx, t, p, tt.pod), tt.pod)
+			if !ok {
+				t.Fatal("NewBatchPreScoreExtension refused the pod")
 			}
-			if tt.wantRefused {
-				return
-			}
-			if got := check == nil; got != tt.wantNoCheck {
-				t.Fatalf("no check: got %v, want %v", got, tt.wantNoCheck)
-			}
-			if tt.wantNoCheck {
-				return
-			}
-			if _, got := check.(*spreadPreScoreExtension); got != tt.wantExtension {
-				t.Errorf("PreScore extension: got %v, want %v", got, tt.wantExtension)
-			}
-			if !check.Compatible(ctx, nil, tt.pod) {
-				t.Error("the first pod must be compatible with its own check")
-			}
-			for _, pod := range tt.compatible {
-				if !check.Compatible(ctx, nil, pod) {
-					t.Errorf("pod %s/%s: want compatible", pod.Namespace, pod.Name)
-				}
-			}
-			for _, pod := range tt.incompatible {
-				if check.Compatible(ctx, nil, pod) {
-					t.Errorf("pod %s/%s: want incompatible", pod.Namespace, pod.Name)
-				}
+			if got := ext != nil; got != tt.wantExtension {
+				t.Errorf("extension: got %v, want %v", got, tt.wantExtension)
 			}
 		})
 	}
@@ -212,11 +304,11 @@ func TestSpreadPreScoreExtensionAddPod(t *testing.T) {
 
 	first := webPod("p1", "ns1")
 	state := scoreFirstPod(ctx, t, p, first)
-	check, ok := p.NewBatchCheck(ctx, state, first)
+	ext, ok := p.NewBatchPreScoreExtension(ctx, state, first)
 	if !ok {
-		t.Fatal("NewBatchCheck refused the pod")
+		t.Fatal("NewBatchPreScoreExtension refused the pod")
 	}
-	e := check.(*spreadPreScoreExtension)
+	e := ext.(*spreadPreScoreExtension)
 	original, err := getPreScoreState(state)
 	if err != nil {
 		t.Fatal(err)
@@ -308,11 +400,11 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 
 			first := tt.newPod("p0")
 			before := setup(existing)
-			check, ok := before.NewBatchCheck(ctx, scoreFirstPod(ctx, t, before, first), first)
+			ext, ok := before.NewBatchPreScoreExtension(ctx, scoreFirstPod(ctx, t, before, first), first)
 			if !ok {
-				t.Fatal("NewBatchCheck refused the pod")
+				t.Fatal("NewBatchPreScoreExtension refused the pod")
 			}
-			e := check.(*spreadPreScoreExtension)
+			e := ext.(*spreadPreScoreExtension)
 
 			placements := []struct {
 				pod  *v1.Pod
@@ -383,21 +475,25 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 	}
 }
 
-// TestBatchCheckSeesServiceChanges checks that later pods are re-evaluated against the Services
-// that exist when they are scheduled, not when the batch started.
-func TestBatchCheckSeesServiceChanges(t *testing.T) {
+// TestSignClusterStateSeesServiceChanges checks that later pods are signed against the Services
+// that exist when they are scheduled, not when the batch started, and that a batch isn't started
+// from counts built for a different selector than the one signed.
+func TestSignClusterStateSeesServiceChanges(t *testing.T) {
 	tests := []struct {
 		name          string
 		objs          []runtime.Object
 		servicesLater []*v1.Service
+		// wantRefused: the first pod's PreScore counts were built for the old selector.
+		wantRefused bool
 	}{
 		{
 			name:          "a Service created during the batch selects the pods",
 			servicesLater: []*v1.Service{webService("ns1")},
 		},
 		{
-			name: "the Service selecting the pods is deleted during the batch",
-			objs: []runtime.Object{webService("ns1")},
+			name:        "the Service selecting the pods is deleted during the batch",
+			objs:        []runtime.Object{webService("ns1")},
+			wantRefused: true,
 		},
 	}
 	for _, tt := range tests {
@@ -410,12 +506,10 @@ func TestBatchCheckSeesServiceChanges(t *testing.T) {
 			p := pl.(*PodTopologySpread)
 
 			first := webPod("p1", "ns1")
-			check, ok := p.NewBatchCheck(ctx, scoreFirstPod(ctx, t, p, first), first)
-			if !ok || check == nil {
-				t.Fatalf("NewBatchCheck: ok %v, check %v", ok, check)
-			}
-			if !check.Compatible(ctx, nil, webPod("p2", "ns1")) {
-				t.Fatal("want compatible before the Services change")
+			state := scoreFirstPod(ctx, t, p, first)
+			before := fullSignature(ctx, t, p, first)
+			if got := fullSignature(ctx, t, p, webPod("p2", "ns1")); !bytes.Equal(got, before) {
+				t.Fatalf("before the Services change: got %s, want %s", got, before)
 			}
 
 			indexer := k8scache.NewIndexer(k8scache.MetaNamespaceKeyFunc, k8scache.Indexers{k8scache.NamespaceIndex: k8scache.MetaNamespaceIndexFunc})
@@ -425,8 +519,11 @@ func TestBatchCheckSeesServiceChanges(t *testing.T) {
 				}
 			}
 			p.services = corelisters.NewServiceLister(indexer)
-			if check.Compatible(ctx, nil, webPod("p3", "ns1")) {
-				t.Error("want incompatible after the Services change")
+			if got := fullSignature(ctx, t, p, webPod("p3", "ns1")); bytes.Equal(got, before) {
+				t.Error("want a different signature after the Services change")
+			}
+			if _, ok := p.NewBatchPreScoreExtension(ctx, state, first); ok == tt.wantRefused {
+				t.Errorf("batch start refused: got %v, want %v", !ok, tt.wantRefused)
 			}
 		})
 	}

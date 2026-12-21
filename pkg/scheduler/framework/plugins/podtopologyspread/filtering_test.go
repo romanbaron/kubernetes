@@ -3614,7 +3614,7 @@ func TestPodTopoSignatures(t *testing.T) {
 			scheduleable: true,
 		},
 		{
-			// Whether the defaults apply is decided by the batch check.
+			// Whether the defaults apply is part of the cluster-state signature.
 			name: "pod no constraints but default",
 			pod: &v1.Pod{
 				Spec: v1.PodSpec{},

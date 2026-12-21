@@ -77,7 +77,8 @@ type frameworkImpl struct {
 	postBindPlugins           []fwk.PostBindPlugin
 	permitPlugins             []fwk.PermitPlugin
 	batchablePlugins          []fwk.SignPlugin
-	batchCheckPlugins         []framework.BatchCompatibilityPlugin
+	clusterStateSignPlugins   []framework.ClusterStateSignPlugin
+	batchPreScorePlugins      []framework.BatchPreScorePlugin
 	podGroupPostFilterPlugins []fwk.PodGroupPostFilterPlugin
 	rankNodesPlugins          []framework.RankNodesPlugin
 	nominationExtensions      []framework.NominationExtensions
@@ -1014,8 +1015,11 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 			if _, implements := pl.(fwk.SignPlugin); implements {
 				f.batchablePlugins = append(f.batchablePlugins, pl.(fwk.SignPlugin))
 				plugins[pl.Name()] = pl.(fwk.SignPlugin)
-				if cp, ok := pl.(framework.BatchCompatibilityPlugin); ok {
-					f.batchCheckPlugins = append(f.batchCheckPlugins, cp)
+				if cp, ok := pl.(framework.ClusterStateSignPlugin); ok {
+					f.clusterStateSignPlugins = append(f.clusterStateSignPlugins, cp)
+				}
+				if pp, ok := pl.(framework.BatchPreScorePlugin); ok {
+					f.batchPreScorePlugins = append(f.batchPreScorePlugins, pp)
 				}
 			} else {
 				unsupportedPlugins.Insert(pl.Name())
@@ -1031,8 +1035,8 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 }
 
 // SignPod returns a signature for a given pod. Any two pods with the same signature should get
-// the same feasibility and scoring for the same set of nodes in the same state, provided they also
-// pass the batch checks of every BatchCompatibilityPlugin. If one or more plugins
+// the same feasibility and scoring for the same set of nodes in the same state, provided their
+// cluster-state signatures (see SignClusterState) are also equal. If one or more plugins
 // is unable to construct a signature for the pod, the result will be nil, which means
 // there is no way to compare this pod against others, and will turn off a number of optimizations
 // for this pod.
@@ -1994,8 +1998,12 @@ func (f *frameworkImpl) StoreScheduleResults(ctx context.Context, pod *v1.Pod, s
 	f.batch.StoreScheduleResults(ctx, pod, state, signature, hintedNode, chosenNode, otherNodes, cycleCount)
 }
 
-func (f *frameworkImpl) NewBatchChecks(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (*framework.BatchChecks, bool) {
-	return framework.NewBatchChecks(ctx, f.batchCheckPlugins, state, pod)
+func (f *frameworkImpl) SignClusterState(ctx context.Context, pod *v1.Pod) fwk.PodSignature {
+	return framework.SignClusterState(ctx, f.clusterStateSignPlugins, pod)
+}
+
+func (f *frameworkImpl) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod) ([]framework.NamedPreScoreExtension, bool) {
+	return framework.NewBatchPreScoreExtensions(ctx, f.batchPreScorePlugins, state, pod)
 }
 
 // RescorePluginRawScores re-runs one score plugin on the given nodes and replaces that plugin's

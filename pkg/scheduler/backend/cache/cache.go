@@ -95,6 +95,9 @@ type cacheImpl struct {
 	// deltas from events handlers while within the scheduler cycle, we only apply and reset the delta to
 	// avoid global re-calculation.
 	pvcRefCountsDelta map[string]int
+
+	// affinityLabelKeys counts the label keys of the affinity terms of the pods in podStates.
+	affinityLabelKeys *framework.AffinityLabelKeys
 }
 
 type podState struct {
@@ -117,6 +120,7 @@ func newCache(ctx context.Context, period time.Duration, apiDispatcher fwk.APIDi
 		compositePodGroupEnabled: compositePodGroupEnabled,
 		apiDispatcher:            apiDispatcher,
 		pvcRefCountsDelta:        make(map[string]int),
+		affinityLabelKeys:        framework.NewAffinityLabelKeys(),
 	}
 }
 
@@ -230,6 +234,13 @@ func (cache *cacheImpl) UpdateSnapshot(logger klog.Logger, nodeSnapshot *Snapsho
 	// Forget all assumed pods from a previous snapshot version.
 	// This is a safety check in case any pod wasn't forgotten in the previous scheduling cycle.
 	nodeSnapshot.forgetAllAssumedPods(logger)
+
+	// The snapshot's copy is back to what it was copied from, since assumed pods were forgotten.
+	if !nodeSnapshot.affinityLabelKeysCopied || nodeSnapshot.affinityLabelKeysGeneration != cache.affinityLabelKeys.Generation() {
+		nodeSnapshot.affinityLabelKeys = cache.affinityLabelKeys.Clone()
+		nodeSnapshot.affinityLabelKeysGeneration = cache.affinityLabelKeys.Generation()
+		nodeSnapshot.affinityLabelKeysCopied = true
+	}
 
 	// HavePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList must be re-created if a node changed its status
 	// from having pods with required anti-affinity with topologyKey other than kubernetes.io/hostname to NOT
@@ -540,6 +551,7 @@ func (cache *cacheImpl) addPod(logger klog.Logger, pod *v1.Pod, assumePod bool) 
 		pod: pod,
 	}
 	cache.podStates[key] = ps
+	cache.affinityLabelKeys.AddPod(pod)
 	if assumePod {
 		cache.assumedPods.Insert(key)
 	}
@@ -591,6 +603,10 @@ func (cache *cacheImpl) removePod(logger klog.Logger, pod *v1.Pod, forgetPod boo
 		}
 	}
 
+	// Uncount the pod object that was counted, which may differ from the one passed in.
+	if ps, ok := cache.podStates[key]; ok {
+		cache.affinityLabelKeys.RemovePod(ps.pod)
+	}
 	delete(cache.podStates, key)
 	delete(cache.assumedPods, key)
 

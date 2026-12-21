@@ -90,7 +90,7 @@ func (pl *PodTopologySpread) Name() string {
 // A placement only changes other nodes' scores under ScheduleAnyway constraints, which the batch
 // keeps up to date, while DoNotSchedule constraints can change other nodes' feasibility, so those
 // pods are not signable. Whether default constraints apply depends on Services and controllers in
-// the cluster, so that is decided by the batch check (see NewBatchCheck).
+// the cluster, so that is in the cluster-state signature (see SignClusterState).
 func (pl *PodTopologySpread) SignPod(ctx context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	if len(pod.Spec.TopologySpreadConstraints) == 0 {
 		return nil, nil

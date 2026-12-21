@@ -448,13 +448,19 @@ type Framework interface {
 	// See git.k8s.io/enhancements/keps/sig-scheduling/5598-opportunistic-batching
 	GetNodeHint(ctx context.Context, pod *v1.Pod, signature fwk.PodSignature, state fwk.CycleState, cycleCount int64) string
 
-	// NewBatchChecks builds the cluster-dependent checks for a batch started by pod, from its cycle
-	// state after filtering and scoring. Any cache keyed by pod signatures must use them; see
-	// BatchChecks. It returns false if pod must not start a batch.
-	NewBatchChecks(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (*BatchChecks, bool)
+	// SignClusterState returns the pod's cluster-state signature: the cluster facts, read now, that
+	// decide how plugins treat the pod. Two pods are interchangeable only if both their pod
+	// signatures and their cluster-state signatures, computed against the same cluster state, are
+	// equal; any cache keyed by pod signatures must compare both. It returns nil if the pod can't
+	// be signed. See ClusterStateSignPlugin.
+	SignClusterState(ctx context.Context, pod *v1.Pod) fwk.PodSignature
+
+	// NewBatchPreScoreExtensions builds the PreScore extensions for a batch started by pod, from
+	// its cycle state after filtering and scoring. It returns false if pod must not start a batch.
+	NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod) ([]NamedPreScoreExtension, bool)
 
 	// StoreScheduleResults stores the results after we have sorted and filtered nodes.
-	// The pod and its cycle state are used to build cluster-dependent batch checks.
+	// The pod and its cycle state are used to sign its cluster state and build PreScore extensions.
 	StoreScheduleResults(ctx context.Context, pod *v1.Pod, state fwk.CycleState, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes SortedScoredNodes, cycleCount int64)
 
 	// IsBatchingDisabled reports whether opportunistic batching is currently disabled on the framework.

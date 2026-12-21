@@ -51,6 +51,7 @@ type snapshotBackupData struct {
 	havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList []fwk.NodeInfo
 	usedPVCRefCounts                                          map[string]int
 	podGroupStates                                            map[fwk.EntityKey]*podGroupStateSnapshot
+	affinityLabelKeys                                         *framework.AffinityLabelKeys
 }
 
 // newSnapshotBackupData is creating a snapshotBackupData struct and it is filling it with original data from snapshot.
@@ -62,8 +63,9 @@ func newSnapshotBackupData(s *Snapshot) *snapshotBackupData {
 		havePodsWithAffinityNodeInfoList: s.havePodsWithAffinityNodeInfoList,
 		havePodsWithRequiredAntiAffinityNodeInfoList:              s.havePodsWithRequiredAntiAffinityNodeInfoList,
 		havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList: s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList,
-		usedPVCRefCounts: s.usedPVCRefCounts,
-		podGroupStates:   s.podGroupStates,
+		usedPVCRefCounts:  s.usedPVCRefCounts,
+		podGroupStates:    s.podGroupStates,
+		affinityLabelKeys: s.affinityLabelKeys,
 	}
 }
 
@@ -76,6 +78,7 @@ func (b *snapshotBackupData) restore(s *Snapshot) {
 	s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList = b.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList
 	s.usedPVCRefCounts = b.usedPVCRefCounts
 	s.podGroupStates = b.podGroupStates
+	s.affinityLabelKeys = b.affinityLabelKeys
 }
 
 // Snapshot is a snapshot of cache NodeInfo and NodeTree order. The scheduler takes a
@@ -124,9 +127,18 @@ type Snapshot struct {
 	snapshotBackup *snapshotBackupData
 	// compositePodGroupEnabled stores the CompositePodGroup feature gate value.
 	compositePodGroupEnabled bool
+	// affinityLabelKeys counts the label keys of the affinity terms of the pods in the snapshot,
+	// including assumed ones. UpdateSnapshot copies it from the cache when the cache's key sets
+	// changed since the last copy, as recorded in affinityLabelKeysGeneration. The counts of a
+	// copy can lag behind the cache's, but never its keys; AssumePod and ForgetPod only add and
+	// then remove their own counts on top.
+	affinityLabelKeys           *framework.AffinityLabelKeys
+	affinityLabelKeysGeneration int64
+	affinityLabelKeysCopied     bool
 }
 
 var _ fwk.SharedLister = &Snapshot{}
+var _ framework.AffinityLabelKeysLister = &Snapshot{}
 var _ fwk.MutableSnapshotSharedLister = &Snapshot{}
 
 // assumedPodState captures what an AssumePod call added to the snapshot's
@@ -175,6 +187,7 @@ func NewEmptySnapshot() *Snapshot {
 		compositePodGroupStates:  make(map[fwk.EntityKey]*compositePodGroupStateSnapshot),
 		genericWorkloadEnabled:   utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload),
 		compositePodGroupEnabled: utilfeature.DefaultFeatureGate.Enabled(features.CompositePodGroup),
+		affinityLabelKeys:        framework.NewAffinityLabelKeys(),
 	}
 }
 
@@ -209,6 +222,9 @@ func NewSnapshot(pods []*v1.Pod, nodes []*v1.Node) *Snapshot {
 	s.havePodsWithRequiredAntiAffinityNodeInfoList = havePodsWithRequiredAntiAffinityNodeInfoList
 	s.havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList = havePodsWithRequiredNonHostScopedAntiAffinityNodeInfoList
 	s.usedPVCRefCounts = createUsedPVCRefCounts(nodeInfoMap)
+	for _, pod := range pods {
+		s.affinityLabelKeys.AddPod(pod)
+	}
 	if s.genericWorkloadEnabled {
 		s.podGroupStates = createPodGroupStates(pods)
 	}
@@ -292,6 +308,10 @@ func (s *Snapshot) StartMutations() error {
 
 	s.usedPVCRefCounts = make(map[string]int)
 	maps.Copy(s.usedPVCRefCounts, s.snapshotBackup.usedPVCRefCounts)
+
+	if s.snapshotBackup.affinityLabelKeys != nil {
+		s.affinityLabelKeys = s.snapshotBackup.affinityLabelKeys.Clone()
+	}
 
 	if s.genericWorkloadEnabled {
 		s.podGroupStates = make(map[fwk.EntityKey]*podGroupStateSnapshot)
@@ -533,6 +553,12 @@ func (s *Snapshot) Get(nodeName string) (fwk.NodeInfo, error) {
 	return nil, fmt.Errorf("nodeinfo not found for node name %q", nodeName)
 }
 
+// AffinityLabelKeys returns the label keys selected by the affinity terms of the snapshot's pods
+// that can apply to pods in namespace.
+func (s *Snapshot) AffinityLabelKeys(namespace string) sets.Set[string] {
+	return s.affinityLabelKeys.Keys(namespace)
+}
+
 func (s *Snapshot) IsPVCUsedByPods(key string) bool {
 	return s.usedPVCRefCounts[key] > 0
 }
@@ -588,6 +614,7 @@ func (s *Snapshot) AssumePod(podInfo *framework.PodInfo) error {
 	for pvcKey := range framework.PodPVCKeys(pod) {
 		s.usedPVCRefCounts[pvcKey]++
 	}
+	s.affinityLabelKeys.AddPod(pod)
 	s.assumedPodStates[key] = state
 	s.assumedPodKeys = append(s.assumedPodKeys, key)
 	// Update the pod group state in the snapshot if the pod belongs to a pod group.
@@ -629,6 +656,7 @@ func (s *Snapshot) ForgetPod(logger klog.Logger, pod *v1.Pod) error {
 		utilruntime.HandleErrorWithLogger(logger, nil, "Cannot remove assumed pod key on ForgetPod: the pod is not the last assumed one", "pod", klog.KObj(pod))
 	}
 	assumedPod := state.pod
+	s.affinityLabelKeys.RemovePod(assumedPod)
 	nodeName := assumedPod.Spec.NodeName
 	if nodeInfo, ok := s.nodeInfoMap[nodeName]; ok {
 		// Calling RemovePod increases the Generation number of the nodeInfo.

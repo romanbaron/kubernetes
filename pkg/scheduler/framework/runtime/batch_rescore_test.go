@@ -32,44 +32,58 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 )
 
-// checkHandle injects batch-compatibility plugins without registering them in the profile.
-type checkHandle struct {
+// clusterStateHandle injects cluster-state sign plugins without registering them in the profile.
+type clusterStateHandle struct {
 	batchHandle
-	plugins []framework.BatchCompatibilityPlugin
+	plugins []*fakeClusterStatePlugin
 }
 
-func (h checkHandle) NewBatchChecks(ctx context.Context, state fwk.CycleState, pod *v1.Pod) (*framework.BatchChecks, bool) {
-	return framework.NewBatchChecks(ctx, h.plugins, state, pod)
+func (h clusterStateHandle) SignClusterState(ctx context.Context, pod *v1.Pod) fwk.PodSignature {
+	plugins := make([]framework.ClusterStateSignPlugin, len(h.plugins))
+	for i, pl := range h.plugins {
+		plugins[i] = pl
+	}
+	return framework.SignClusterState(ctx, plugins, pod)
 }
 
-type fakeCheckPlugin struct {
-	name   string
-	refuse bool
-	check  framework.BatchCheck
+func (h clusterStateHandle) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod) ([]framework.NamedPreScoreExtension, bool) {
+	plugins := make([]framework.BatchPreScorePlugin, len(h.plugins))
+	for i, pl := range h.plugins {
+		plugins[i] = pl
+	}
+	return framework.NewBatchPreScoreExtensions(ctx, plugins, state, pod)
 }
 
-func (pl *fakeCheckPlugin) Name() string { return pl.name }
+// fakeClusterStatePlugin signs value as its cluster state; tests change value to change the
+// cluster state between pods.
+type fakeClusterStatePlugin struct {
+	name         string
+	value        string
+	refuseSign   bool
+	refuseExtend bool
+	ext          framework.BatchPreScoreExtension
+}
 
-func (pl *fakeCheckPlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+func (pl *fakeClusterStatePlugin) Name() string { return pl.name }
+
+func (pl *fakeClusterStatePlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	return nil, nil
 }
 
-func (pl *fakeCheckPlugin) NewBatchCheck(context.Context, fwk.CycleState, *v1.Pod) (framework.BatchCheck, bool) {
-	return pl.check, !pl.refuse
+func (pl *fakeClusterStatePlugin) SignClusterState(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	if pl.refuseSign {
+		return nil, fwk.NewStatus(fwk.Unschedulable, "refused")
+	}
+	return []fwk.SignFragment{{Key: pl.name, Value: pl.value}}, nil
 }
 
-type fakeCheck struct {
-	compatible bool
-}
-
-func (c *fakeCheck) Compatible(context.Context, fwk.CycleState, *v1.Pod) bool {
-	return c.compatible
+func (pl *fakeClusterStatePlugin) NewBatchPreScoreExtension(context.Context, fwk.CycleState, *v1.Pod) (framework.BatchPreScoreExtension, bool) {
+	return pl.ext, !pl.refuseExtend
 }
 
 // fakePreScoreExtension records placements and hands configurableScorePlugin the PreScore state it
 // needs.
 type fakePreScoreExtension struct {
-	fakeCheck
 	nodes  []string
 	placed []string
 }
@@ -111,24 +125,30 @@ func scoredNode(name string, score int64) fwk.NodePluginScores {
 	}
 }
 
-// TestBatchCheckCreation covers what the batch does with the outcome of building checks; the
-// outcomes themselves are covered by TestNewBatchChecks in the framework package.
-func TestBatchCheckCreation(t *testing.T) {
+// TestBatchCreationClusterState covers what the batch does when the first pod's cluster state
+// can't be signed or a PreScore extension can't be built for it.
+func TestBatchCreationClusterState(t *testing.T) {
 	tests := []struct {
-		name      string
-		refuse    bool
-		wantBatch bool
-		wantStore map[string]int
+		name         string
+		refuseSign   bool
+		refuseExtend bool
+		wantBatch    bool
+		wantStore    map[string]int
 	}{
 		{
-			name:      "check accepted",
+			name:      "cluster state signed",
 			wantBatch: true,
 			wantStore: map[string]int{metrics.StoreResultStored: 1},
 		},
 		{
-			name:      "plugin refuses the first pod",
-			refuse:    true,
-			wantStore: map[string]int{metrics.StoreResultBatchRefused: 1},
+			name:       "cluster state of the first pod not signable",
+			refuseSign: true,
+			wantStore:  map[string]int{metrics.StoreResultBatchRefused: 1},
+		},
+		{
+			name:         "PreScore extension refused for the first pod",
+			refuseExtend: true,
+			wantStore:    map[string]int{metrics.StoreResultBatchRefused: 1},
 		},
 	}
 	for _, tt := range tests {
@@ -138,8 +158,8 @@ func TestBatchCheckCreation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create framework: %v", err)
 			}
-			pl := &fakeCheckPlugin{name: "fakeCheck", refuse: tt.refuse, check: &fakeCheck{compatible: true}}
-			batch := newOpportunisticBatch(checkHandle{testFwk.(batchHandle), []framework.BatchCompatibilityPlugin{pl}}, false, time.Minute)
+			pl := &fakeClusterStatePlugin{name: "fake", refuseSign: tt.refuseSign, refuseExtend: tt.refuseExtend}
+			batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, false, time.Minute)
 
 			resetBatchMetrics()
 			batch.StoreScheduleResults(ctx, blockingPod("pod1"), framework.NewCycleState(), fwk.PodSignature("sig"), "", "n1", newTestNodes([]string{"n2"}), 1)
@@ -152,21 +172,30 @@ func TestBatchCheckCreation(t *testing.T) {
 	}
 }
 
-func TestBatchCheckCompatible(t *testing.T) {
+func TestBatchClusterStateSignature(t *testing.T) {
 	tests := []struct {
-		name       string
-		compatible bool
+		name string
+		// laterValue is the cluster state signed for the second pod; the first pod signs "a".
+		laterValue string
+		refuseSign bool
 		wantHint   string
 		wantFlush  map[string]int
 	}{
 		{
-			name:       "compatible pod gets the hint",
-			compatible: true,
+			name:       "equal cluster-state signature gets the hint",
+			laterValue: "a",
 			wantHint:   "n2",
 		},
 		{
-			name:      "incompatible pod flushes the batch",
-			wantFlush: map[string]int{metrics.BatchFlushCheckFailed: 1},
+			name:       "different cluster-state signature flushes the batch",
+			laterValue: "b",
+			wantFlush:  map[string]int{metrics.BatchFlushClusterStateMismatch: 1},
+		},
+		{
+			name:       "unsignable cluster state flushes the batch",
+			laterValue: "a",
+			refuseSign: true,
+			wantFlush:  map[string]int{metrics.BatchFlushClusterStateMismatch: 1},
 		},
 	}
 	for _, tt := range tests {
@@ -176,14 +205,16 @@ func TestBatchCheckCompatible(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create framework: %v", err)
 			}
-			pl := &fakeCheckPlugin{name: "fakeCheck", check: &fakeCheck{compatible: tt.compatible}}
-			batch := newOpportunisticBatch(checkHandle{testFwk.(batchHandle), []framework.BatchCompatibilityPlugin{pl}}, false, time.Minute)
+			pl := &fakeClusterStatePlugin{name: "fake", value: "a"}
+			batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, false, time.Minute)
 
 			pod1 := blockingPod("pod1")
 			sig := fwk.PodSignature("sig")
 			batch.StoreScheduleResults(ctx, pod1, framework.NewCycleState(), sig, "", "n1", newTestNodes([]string{"n2"}), 1)
 			// pod1 blocks n1 for pod2, so the hint comes straight from the cached list.
 			lister.nodes = nodeInfoLister{testNodeInfo("n1", pod1), testNodeInfo("n2")}
+			pl.value = tt.laterValue
+			pl.refuseSign = tt.refuseSign
 
 			resetBatchMetrics()
 			hint := batch.GetNodeHint(ctx, blockingPod("pod2"), sig, framework.NewCycleState(), 2)
@@ -249,9 +280,9 @@ func TestBatchPreScoreExtension(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create framework: %v", err)
 			}
-			ext := &fakePreScoreExtension{fakeCheck: fakeCheck{compatible: true}, nodes: []string{"n1", "n2", "n3"}}
-			pl := &fakeCheckPlugin{name: "configurableScore", check: ext}
-			batch := newOpportunisticBatch(checkHandle{testFwk.(batchHandle), []framework.BatchCompatibilityPlugin{pl}}, tt.podGroupCycle, time.Minute)
+			ext := &fakePreScoreExtension{nodes: []string{"n1", "n2", "n3"}}
+			pl := &fakeClusterStatePlugin{name: "configurableScore", ext: ext}
+			batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, tt.podGroupCycle, time.Minute)
 
 			newPod := blockingPod
 			if tt.prevNodeFeasible {

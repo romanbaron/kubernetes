@@ -665,7 +665,7 @@ func TestPodAffinitySignature(t *testing.T) {
 		config            config.InterPodAffinityArgs
 	}{
 		{
-			// Labels are compared by the batch check on relevant keys only.
+			// Labels on relevant keys are part of the cluster-state signature.
 			name: "no affinity, default settings",
 			pod: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
