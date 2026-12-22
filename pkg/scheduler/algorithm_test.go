@@ -2127,6 +2127,8 @@ func TestSchedulePodClusterStateSigning(t *testing.T) {
 		nominated bool
 		// wantSignCalls is the total number of signings after each pod.
 		wantSignCalls []int32
+		// wantEvaluated, if set, is the number of nodes evaluated for each pod.
+		wantEvaluated []int
 	}{
 		{
 			// The first pod's PreScore signs; storing its results reuses that. The second pod's
@@ -2134,6 +2136,7 @@ func TestSchedulePodClusterStateSigning(t *testing.T) {
 			name:          "cold miss, then warm hit",
 			nodes:         3,
 			wantSignCalls: []int32{1, 2},
+			wantEvaluated: []int{3, 1},
 		},
 		{
 			name:            "PreFilter rejection",
@@ -2207,6 +2210,8 @@ func TestSchedulePodClusterStateSigning(t *testing.T) {
 			}
 
 			var gotSignCalls []int32
+			var gotEvaluated []int
+			var staleSignCalls atomic.Int32
 			for i := range tt.wantSignCalls {
 				cycle = int64(i + 1)
 				pod := st.MakePod().Name(fmt.Sprintf("pod-%d", i)).UID(fmt.Sprintf("pod-%d", i)).Namespace(v1.NamespaceDefault).Obj()
@@ -2218,10 +2223,25 @@ func TestSchedulePodClusterStateSigning(t *testing.T) {
 					t.Fatal(err)
 				}
 				queuedPodInfo := &framework.QueuedPodInfo{PodInfo: podInfo}
-				if !tt.noPodSignature {
+				switch {
+				case tt.noPodSignature:
+				case tt.batchingOff:
+					// The framework signs no pods with the gate off; a signature must still not
+					// enable the memo.
 					queuedPodInfo.PodSignature = fwk.PodSignature("sig")
+				default:
+					queuedPodInfo.PodSignature = schedFwk.SignPod(ctx, pod)
+					if queuedPodInfo.PodSignature == nil {
+						t.Fatal("the framework couldn't sign the pod")
+					}
 				}
-				_, err = algo.SchedulePod(ctx, schedFwk, framework.NewCycleState(), queuedPodInfo)
+				// A memo left in the state must never be read: the attempt replaces or drops it.
+				state := framework.NewCycleState()
+				framework.InstallClusterStateMemo(state, func(context.Context) (fwk.PodSignature, framework.ClusterStateFragments) {
+					staleSignCalls.Add(1)
+					return fwk.PodSignature("stale"), nil
+				})
+				res, err := algo.SchedulePod(ctx, schedFwk, state, queuedPodInfo)
 				if tt.rejectPreFilter {
 					if err == nil {
 						t.Fatal("SchedulePod succeeded despite the PreFilter rejection")
@@ -2230,9 +2250,18 @@ func TestSchedulePodClusterStateSigning(t *testing.T) {
 					t.Fatalf("SchedulePod(pod-%d): %v", i, err)
 				}
 				gotSignCalls = append(gotSignCalls, pl.signCalls.Load())
+				gotEvaluated = append(gotEvaluated, res.EvaluatedNodes)
 			}
 			if diff := cmp.Diff(tt.wantSignCalls, gotSignCalls); diff != "" {
 				t.Errorf("cluster-state signings after each pod (-want,+got):\n%s", diff)
+			}
+			if tt.wantEvaluated != nil {
+				if diff := cmp.Diff(tt.wantEvaluated, gotEvaluated); diff != "" {
+					t.Errorf("evaluated nodes per pod (-want,+got):\n%s", diff)
+				}
+			}
+			if n := staleSignCalls.Load(); n != 0 {
+				t.Errorf("read a stale cluster-state memo %d times", n)
 			}
 			wantMemo := !tt.batchingOff && !tt.noPodSignature
 			for i, saw := range pl.preScoreSaw {

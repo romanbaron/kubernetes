@@ -59,6 +59,8 @@ func (h clusterStateHandle) SignPodWithClusterState(ctx context.Context, pod *v1
 	return framework.SignPodWithClusterState(ctx, plugins, pod)
 }
 
+func (h clusterStateHandle) HasClusterStateSignPlugins() bool { return len(h.plugins) > 0 }
+
 // fakeClusterStatePlugin signs value as its cluster state; tests change value to change the
 // cluster state between pods.
 type fakeClusterStatePlugin struct {
@@ -89,7 +91,9 @@ func (pl *fakeClusterStatePlugin) SignPodWithClusterState(context.Context, *v1.P
 
 // attemptState returns a CycleState for a scheduling attempt of pod, with the cluster-state memo
 // installed the way the scheduling algorithm installs it.
-func attemptState(h batchHandle, pod *v1.Pod) fwk.CycleState {
+func attemptState(h interface {
+	SignPodWithClusterState(context.Context, *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments)
+}, pod *v1.Pod) fwk.CycleState {
 	state := framework.NewCycleState()
 	framework.InstallClusterStateMemo(state, func(ctx context.Context) (fwk.PodSignature, framework.ClusterStateFragments) {
 		return h.SignPodWithClusterState(ctx, pod)
@@ -343,11 +347,12 @@ func scoredNode(name string, score int64) fwk.NodePluginScores {
 }
 
 // TestBatchCreationClusterState covers what the batch does when the first pod's cluster state
-// can't be signed.
+// can't be signed, or its attempt has no cluster-state memo.
 func TestBatchCreationClusterState(t *testing.T) {
 	tests := []struct {
 		name       string
 		refuseSign bool
+		noMemo     bool
 		wantBatch  bool
 		wantStore  map[string]int
 	}{
@@ -361,6 +366,12 @@ func TestBatchCreationClusterState(t *testing.T) {
 			refuseSign: true,
 			wantStore:  map[string]int{metrics.StoreResultBatchRefused: 1},
 		},
+		{
+			// Signing the listers now could disagree with what the pod's PreScore read.
+			name:      "no cluster-state memo for the first pod's attempt",
+			noMemo:    true,
+			wantStore: map[string]int{metrics.StoreResultBatchRefused: 1},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -370,15 +381,24 @@ func TestBatchCreationClusterState(t *testing.T) {
 				t.Fatalf("Failed to create framework: %v", err)
 			}
 			pl := &fakeClusterStatePlugin{name: "fake", refuseSign: tt.refuseSign}
-			batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, false, time.Minute)
+			h := clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}
+			batch := newOpportunisticBatch(h, false, time.Minute)
 
 			resetBatchMetrics()
-			batch.StoreScheduleResults(ctx, blockingPod("pod1"), framework.NewCycleState(), fwk.PodSignature("sig"), "", "n1", newTestNodes([]string{"n2"}), 1)
+			pod1 := blockingPod("pod1")
+			state := attemptState(h, pod1)
+			if tt.noMemo {
+				state = framework.NewCycleState()
+			}
+			batch.StoreScheduleResults(ctx, pod1, state, fwk.PodSignature("sig"), "", "n1", newTestNodes([]string{"n2"}), 1)
 
 			if got := batch.state != nil; got != tt.wantBatch {
 				t.Errorf("batch created: got %v, want %v", got, tt.wantBatch)
 			}
 			assertStoreResults(t, testFwk.ProfileName(), tt.wantStore)
+			if tt.noMemo && pl.signCalls != 0 {
+				t.Errorf("signed the listers %d times without a memo, want 0", pl.signCalls)
+			}
 		})
 	}
 }
@@ -389,8 +409,10 @@ func TestBatchClusterStateSignature(t *testing.T) {
 		// laterValue is the cluster state signed for the second pod; the first pod signs "a".
 		laterValue string
 		refuseSign bool
-		wantHint   string
-		wantFlush  map[string]int
+		// noMemo: the second pod's attempt has no cluster-state memo.
+		noMemo    bool
+		wantHint  string
+		wantFlush map[string]int
 	}{
 		{
 			name:       "equal cluster-state signature gets the hint",
@@ -408,6 +430,12 @@ func TestBatchClusterStateSignature(t *testing.T) {
 			refuseSign: true,
 			wantFlush:  map[string]int{metrics.BatchFlushClusterStateMismatch: 1},
 		},
+		{
+			name:       "no cluster-state memo for the attempt flushes the batch",
+			laterValue: "a",
+			noMemo:     true,
+			wantFlush:  map[string]int{metrics.BatchFlushClusterStateMismatch: 1},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -417,18 +445,28 @@ func TestBatchClusterStateSignature(t *testing.T) {
 				t.Fatalf("Failed to create framework: %v", err)
 			}
 			pl := &fakeClusterStatePlugin{name: "fake", value: "a"}
-			batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, false, time.Minute)
+			h := clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}
+			batch := newOpportunisticBatch(h, false, time.Minute)
 
 			pod1 := blockingPod("pod1")
 			sig := fwk.PodSignature("sig")
-			batch.StoreScheduleResults(ctx, pod1, framework.NewCycleState(), sig, "", "n1", newTestNodes([]string{"n2"}), 1)
+			batch.StoreScheduleResults(ctx, pod1, attemptState(h, pod1), sig, "", "n1", newTestNodes([]string{"n2"}), 1)
 			// pod1 blocks n1 for pod2, so the hint comes straight from the cached list.
 			lister.nodes = nodeInfoLister{testNodeInfo("n1", pod1), testNodeInfo("n2")}
 			pl.value = tt.laterValue
 			pl.refuseSign = tt.refuseSign
 
 			resetBatchMetrics()
-			hint := batch.GetNodeHint(ctx, blockingPod("pod2"), sig, framework.NewCycleState(), 2)
+			pod2 := blockingPod("pod2")
+			state2 := attemptState(h, pod2)
+			if tt.noMemo {
+				state2 = framework.NewCycleState()
+			}
+			signCalls := pl.signCalls
+			hint := batch.GetNodeHint(ctx, pod2, sig, state2, 2)
+			if tt.noMemo && pl.signCalls != signCalls {
+				t.Errorf("signed the listers %d times without a memo, want 0", pl.signCalls-signCalls)
+			}
 			if hint != tt.wantHint {
 				t.Errorf("hint: got %q, want %q", hint, tt.wantHint)
 			}
@@ -1040,9 +1078,10 @@ func TestBatchRefusesNilPod(t *testing.T) {
 		t.Fatalf("Failed to create framework: %v", err)
 	}
 	pl := &fakeClusterStatePlugin{name: "fake"}
-	batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, false, time.Minute)
+	h := clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}
+	batch := newOpportunisticBatch(h, false, time.Minute)
 	resetBatchMetrics()
-	batch.StoreScheduleResults(ctx, nil, framework.NewCycleState(), fwk.PodSignature("sig"), "", "n1", newTestNodes([]string{"n2"}), 1)
+	batch.StoreScheduleResults(ctx, nil, attemptState(h, nil), fwk.PodSignature("sig"), "", "n1", newTestNodes([]string{"n2"}), 1)
 	if batch.state != nil {
 		t.Error("a batch was started without a pod")
 	}
@@ -1175,8 +1214,9 @@ func TestBatchStoreUsesAttemptClusterState(t *testing.T) {
 }
 
 // TestBatchHintUsesAttemptClusterState changes the cluster state right after the batch lookup
-// read it. Rescoring the hinted node, and storing the results, use the cluster state the lookup
-// read, without reading it again; the next pod's attempt reads the change.
+// read it. Rescoring the hinted node, and storing the results in a new batch when the pod didn't
+// take the hint, use the cluster state the lookup read, without reading it again; the next pod's
+// attempt reads the change.
 func TestBatchHintUsesAttemptClusterState(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -1217,7 +1257,8 @@ func TestBatchHintUsesAttemptClusterState(t *testing.T) {
 			state2 := attemptState(h, pod2)
 			pl.afterSign = func() { pl.value = tt.afterLookup }
 			resetBatchMetrics()
-			if hint := batch.GetNodeHint(ctx, pod2, sig, state2, 2); hint == "" {
+			hint := batch.GetNodeHint(ctx, pod2, sig, state2, 2)
+			if hint == "" {
 				t.Fatal("no hint for the second pod")
 			}
 			assertBatchCounters(t, testFwk.ProfileName(), nil, nil, 1)
@@ -1227,6 +1268,19 @@ func TestBatchHintUsesAttemptClusterState(t *testing.T) {
 			}
 			if got := mustClusterSignature(ctx, t, state2); !bytes.Equal(got, want) {
 				t.Errorf("cluster state for storing: got %s, want %s", got, want)
+			}
+
+			chosen := "n1"
+			if hint == chosen {
+				chosen = "n2"
+			}
+			batch.StoreScheduleResults(ctx, pod2, state2, sig, hint, chosen,
+				framework.NewSortedScoredNodes([]fwk.NodePluginScores{scoredNode(hint, 5)}), 2)
+			if batch.state == nil {
+				t.Fatal("no batch was started for the second pod")
+			}
+			if got := batch.state.clusterSignature; !bytes.Equal(got, want) {
+				t.Errorf("new batch cluster-state signature: got %s, want %s", got, want)
 			}
 			if pl.signCalls != 2 {
 				t.Errorf("signed %d times over two pods, want 2", pl.signCalls)
@@ -1247,4 +1301,37 @@ func mustClusterSignature(ctx context.Context, t *testing.T, state fwk.CycleStat
 		t.Fatal("no cluster-state memo in the cycle state")
 	}
 	return sig
+}
+
+// TestBatchCycleStateDropsAttemptClusterState checks that the CycleState the batch keeps for its
+// PreScore extensions doesn't carry the first pod's cluster-state memo past its attempt.
+func TestBatchCycleStateDropsAttemptClusterState(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ext := &extScorePlugin{zones: map[string]string{"n1": "a", "n2": "a", "n3": "a"}}
+	f, lister, err := newExtBatchTestFramework(ctx, ext, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	h := clusterStateHandle{f, []*fakeClusterStatePlugin{{name: "fake", value: "s1"}}}
+	batch := newOpportunisticBatch(h, false, time.Minute)
+	pod1 := blockingPod("pod1")
+	lister.nodes = nodeInfoLister{testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+	state := attemptState(h, pod1)
+	if status := f.RunPreScorePlugins(ctx, state, pod1, lister.nodes); !status.IsSuccess() {
+		t.Fatalf("PreScore: %v", status)
+	}
+	cached := framework.NewSortedScoredNodes([]fwk.NodePluginScores{
+		cachedNode("n2", pluginScore{extScoreName, 0, 100}),
+		cachedNode("n3", pluginScore{extScoreName, 0, 100}),
+	})
+	batch.StoreScheduleResults(ctx, pod1, state, fwk.PodSignature("sig"), "", "n1", cached, 1)
+	if batch.state == nil || batch.state.cycleState == nil {
+		t.Fatal("no batch with a CycleState was created")
+	}
+	if _, _, ok := framework.ResolveClusterState(ctx, batch.state.cycleState); ok {
+		t.Error("the batch's CycleState kept the first pod's cluster-state memo")
+	}
+	if _, _, ok := framework.ResolveClusterState(ctx, state); !ok {
+		t.Error("dropping the memo from the batch's clone dropped it from the attempt")
+	}
 }

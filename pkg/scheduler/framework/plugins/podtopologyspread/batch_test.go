@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"testing"
 
@@ -167,14 +168,17 @@ func TestSignPodWithClusterState(t *testing.T) {
 		pod          *v1.Pod
 		wantRefused  bool
 		wantFragment bool
-		equal        []*v1.Pod
-		different    []*v1.Pod
+		// wantCluster, if set, is the exact cluster-state signature of pod.
+		wantCluster string
+		equal       []*v1.Pod
+		different   []*v1.Pod
 	}{
 		{
 			name:         "system defaults, nothing selects the pod",
 			args:         config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
 			pod:          webPod("p1", "ns1"),
 			wantFragment: true,
+			wantCluster:  `{"PodTopologySpread.DefaultSelector":""}`,
 			equal:        []*v1.Pod{webPod("p2", "ns1")},
 			different:    []*v1.Pod{withConstraint(webPod("p4", "ns1"))},
 		},
@@ -184,6 +188,7 @@ func TestSignPodWithClusterState(t *testing.T) {
 			objs:         []runtime.Object{webService("ns1")},
 			pod:          webPod("p1", "ns1"),
 			wantFragment: true,
+			wantCluster:  `{"PodTopologySpread.DefaultSelector":"app=web"}`,
 			equal:        []*v1.Pod{webPod("p2", "ns1")},
 			different: []*v1.Pod{
 				st.MakePod().Name("p4").Namespace("ns1").Label("app", "other").Obj(),
@@ -241,6 +246,12 @@ func TestSignPodWithClusterState(t *testing.T) {
 			}
 			if got := len(fragments) > 0; got != tt.wantFragment {
 				t.Errorf("fragment: got %v, want %v", fragments, tt.wantFragment)
+			}
+			if tt.wantCluster != "" {
+				// defaultSelectorFragment must marshal to the bare selector string.
+				if got, _ := framework.SignPodWithClusterState(ctx, []fwk.ClusterStateSignPlugin{p}, tt.pod); string(got) != tt.wantCluster {
+					t.Errorf("cluster-state signature: got %s, want %s", got, tt.wantCluster)
+				}
 			}
 			want := fullSignature(ctx, t, p, tt.pod)
 			if want == nil {
@@ -764,30 +775,65 @@ func TestPreScoreUsesAttemptClusterState(t *testing.T) {
 }
 
 // TestDoNotScheduleDefaultsUseAttemptSelector checks that PreFilter enforces DoNotSchedule
-// default constraints with the selector read for the attempt, even though such pods aren't
-// signable, and that the batch sees the same cluster state when the Services change mid-attempt.
+// default constraints, and PreScore builds ScheduleAnyway ones, with the selector read for the
+// attempt, even though pods with DoNotSchedule defaults aren't signable, and that the batch sees
+// the same cluster state when the Services change mid-attempt.
 func TestDoNotScheduleDefaultsUseAttemptSelector(t *testing.T) {
-	args := config.PodTopologySpreadArgs{
-		DefaultingType: config.ListDefaulting,
-		DefaultConstraints: []v1.TopologySpreadConstraint{
-			{MaxSkew: 1, TopologyKey: v1.LabelTopologyZone, WhenUnsatisfiable: v1.DoNotSchedule},
-		},
+	webTierService := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-tier", Namespace: "ns1"},
+		Spec:       v1.ServiceSpec{Selector: map[string]string{"app": "web", "tier": "front"}},
 	}
+	zoneDoNotSchedule := v1.TopologySpreadConstraint{MaxSkew: 1, TopologyKey: v1.LabelTopologyZone, WhenUnsatisfiable: v1.DoNotSchedule}
+	hostnameScheduleAnyway := v1.TopologySpreadConstraint{MaxSkew: 1, TopologyKey: v1.LabelHostname, WhenUnsatisfiable: v1.ScheduleAnyway}
 	tests := []struct {
 		name                 string
+		defaults             []v1.TopologySpreadConstraint
 		atAttempt, afterward []*v1.Service
-		// wantNodeARejected: the hard constraint applies; node-a's zone already has a match.
-		wantNodeARejected bool
-		// wantSigned: the attempt's cluster state is signable, so a batch could start.
-		wantSigned bool
+		// wantNodeACode: node-a's zone already has e1, which only app=web selects.
+		wantNodeACode fwk.Code
+		// wantPreScoreSelector is the selector of PreScore's constraint; empty if PreScore skips.
+		wantPreScoreSelector string
+		// wantSigned, wantNextSigned: the attempt's and the next attempt's cluster state is
+		// signable, so a batch could start.
+		wantSigned, wantNextSigned bool
 	}{
 		{
-			name:              "non-empty hard selector, the Service is deleted mid-attempt",
-			atAttempt:         []*v1.Service{webService("ns1")},
-			wantNodeARejected: true,
+			name:           "non-empty hard selector, the Service is deleted mid-attempt",
+			defaults:       []v1.TopologySpreadConstraint{zoneDoNotSchedule},
+			atAttempt:      []*v1.Service{webService("ns1")},
+			wantNodeACode:  fwk.Unschedulable,
+			wantNextSigned: true,
 		},
 		{
 			name:       "empty selector, a Service selects the pod mid-attempt",
+			defaults:   []v1.TopologySpreadConstraint{zoneDoNotSchedule},
+			afterward:  []*v1.Service{webService("ns1")},
+			wantSigned: true,
+		},
+		{
+			name:          "hard selector S1 changes to S2 mid-attempt, S1 rejects node-a",
+			defaults:      []v1.TopologySpreadConstraint{zoneDoNotSchedule},
+			atAttempt:     []*v1.Service{webService("ns1")},
+			afterward:     []*v1.Service{webTierService},
+			wantNodeACode: fwk.Unschedulable,
+		},
+		{
+			name:      "hard selector S2 changes to S1 mid-attempt, S2 allows node-a",
+			defaults:  []v1.TopologySpreadConstraint{zoneDoNotSchedule},
+			atAttempt: []*v1.Service{webTierService},
+			afterward: []*v1.Service{webService("ns1")},
+		},
+		{
+			name:                 "mixed defaults, the Service is deleted mid-attempt",
+			defaults:             []v1.TopologySpreadConstraint{zoneDoNotSchedule, hostnameScheduleAnyway},
+			atAttempt:            []*v1.Service{webService("ns1")},
+			wantNodeACode:        fwk.Unschedulable,
+			wantPreScoreSelector: "app=web",
+			wantNextSigned:       true,
+		},
+		{
+			name:       "mixed defaults, a Service selects the pod mid-attempt",
+			defaults:   []v1.TopologySpreadConstraint{zoneDoNotSchedule, hostnameScheduleAnyway},
 			afterward:  []*v1.Service{webService("ns1")},
 			wantSigned: true,
 		},
@@ -797,10 +843,16 @@ func TestDoNotScheduleDefaultsUseAttemptSelector(t *testing.T) {
 			_, ctx := ktesting.NewTestContext(t)
 			ctx, cancel := context.WithCancel(ctx)
 			defer cancel()
+			args := config.PodTopologySpreadArgs{DefaultingType: config.ListDefaulting, DefaultConstraints: tt.defaults}
 			existing := []*v1.Pod{st.MakePod().Name("e1").Namespace("ns1").Label("app", "web").Node("node-a").Obj()}
 			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(existing, batchTestNodes()), nil)
 			p := pl.(*PodTopologySpread)
-			pod := webPod("p1", "ns1")
+			newPod := func(name string) *v1.Pod {
+				pod := webPod(name, "ns1")
+				pod.Labels["tier"] = "front"
+				return pod
+			}
+			pod := newPod("p1")
 			nodeInfos, err := p.sharedLister.NodeInfos().List()
 			if err != nil {
 				t.Fatal(err)
@@ -817,19 +869,28 @@ func TestDoNotScheduleDefaultsUseAttemptSelector(t *testing.T) {
 				t.Errorf("PreFilter with DoNotSchedule default constraints signed %d times, want 1", calls)
 			}
 
-			rejected := false
+			code := fwk.Success
 			if !s.IsSkip() {
 				nodeA, err := p.sharedLister.NodeInfos().Get("node-a")
 				if err != nil {
 					t.Fatal(err)
 				}
-				rejected = !p.Filter(ctx, state, pod, nodeA).IsSuccess()
+				code = p.Filter(ctx, state, pod, nodeA).Code()
 			}
-			if rejected != tt.wantNodeARejected {
-				t.Errorf("node-a rejected: got %v, want %v", rejected, tt.wantNodeARejected)
+			if code != tt.wantNodeACode {
+				t.Errorf("node-a Filter code: got %v, want %v", code, tt.wantNodeACode)
 			}
-			// PreScore has no ScheduleAnyway constraints to build.
+
 			scorePod(ctx, t, p, state, pod)
+			skipped := state.GetSkipScorePlugins().Has(Name)
+			if skipped != (tt.wantPreScoreSelector == "") {
+				t.Errorf("PreScore skipped: got %v, want %v", skipped, tt.wantPreScoreSelector == "")
+			}
+			if !skipped {
+				if got := mustPreScoreState(t, state).Constraints[0].Selector.String(); got != tt.wantPreScoreSelector {
+					t.Errorf("PreScore selector: got %q, want %q", got, tt.wantPreScoreSelector)
+				}
+			}
 			if got := mustResolveClusterState(ctx, t, state) != nil; got != tt.wantSigned {
 				t.Errorf("attempt signed: got %v, want %v", got, tt.wantSigned)
 			}
@@ -837,13 +898,75 @@ func TestDoNotScheduleDefaultsUseAttemptSelector(t *testing.T) {
 				t.Errorf("signed %d times in the attempt, want 1", calls)
 			}
 
-			// The next pod reads the changed Services: a signable state becomes unsignable, which
-			// flushes a batch keyed by the attempt's signature, and the other way round.
-			next := installMemo(p, webPod("p2", "ns1"), &calls, nil)
-			if got := mustResolveClusterState(ctx, t, next) != nil; got == tt.wantSigned {
-				t.Errorf("next attempt signed: got %v, want %v", got, !tt.wantSigned)
+			// The next pod reads the changed Services; a batch keyed by the attempt's signature
+			// is flushed whenever either side is unsignable.
+			next := installMemo(p, newPod("p2"), &calls, nil)
+			if got := mustResolveClusterState(ctx, t, next) != nil; got != tt.wantNextSigned {
+				t.Errorf("next attempt signed: got %v, want %v", got, tt.wantNextSigned)
 			}
 		})
+	}
+}
+
+type errorClusterStateSigner struct{}
+
+func (errorClusterStateSigner) Name() string { return "ErrorSigner" }
+
+func (errorClusterStateSigner) SignPod(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	return nil, nil
+}
+
+func (errorClusterStateSigner) SignPodWithClusterState(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	return nil, fwk.AsStatus(errors.New("lister unavailable"))
+}
+
+// TestErrorSignerBeforePodTopologySpread checks that a sign plugin that fails before
+// PodTopologySpread leaves the attempt unsignable without hiding the selector PreFilter needs.
+func TestErrorSignerBeforePodTopologySpread(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	args := config.PodTopologySpreadArgs{
+		DefaultingType:     config.ListDefaulting,
+		DefaultConstraints: []v1.TopologySpreadConstraint{{MaxSkew: 1, TopologyKey: v1.LabelTopologyZone, WhenUnsatisfiable: v1.DoNotSchedule}},
+	}
+	existing := []*v1.Pod{st.MakePod().Name("e1").Namespace("ns1").Label("app", "web").Node("node-a").Obj()}
+	pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(existing, batchTestNodes()), []runtime.Object{webService("ns1")})
+	p := pl.(*PodTopologySpread)
+	pod := webPod("p1", "ns1")
+
+	calls := 0
+	state := framework.NewCycleState()
+	framework.InstallClusterStateMemo(state, func(ctx context.Context) (fwk.PodSignature, framework.ClusterStateFragments) {
+		calls++
+		defer setServices(t, p)
+		return framework.SignPodWithClusterState(ctx, []fwk.ClusterStateSignPlugin{errorClusterStateSigner{}, p}, pod)
+	})
+	nodeInfos, err := p.sharedLister.NodeInfos().List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, s := p.PreFilter(ctx, state, pod, nodeInfos); !s.IsSuccess() {
+		t.Fatalf("PreFilter: %v", s)
+	}
+	nodeA, err := p.sharedLister.NodeInfos().Get("node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := p.Filter(ctx, state, pod, nodeA).Code(); code != fwk.Unschedulable {
+		t.Errorf("node-a Filter code: got %v, want %v", code, fwk.Unschedulable)
+	}
+	sig, fragments, _ := framework.ResolveClusterState(ctx, state)
+	if sig != nil {
+		t.Errorf("signature despite the failing signer: %s", sig)
+	}
+	if v, ok := fragments[defaultSelectorSignerName]; !ok {
+		t.Errorf("no default selector fragment: %v", fragments)
+	} else if b, err := json.Marshal(v); err != nil || string(b) != `"app=web"` {
+		t.Errorf("default selector fragment: got %s (%v), want \"app=web\"", b, err)
+	}
+	if calls != 1 {
+		t.Errorf("signed %d times, want 1", calls)
 	}
 }
 

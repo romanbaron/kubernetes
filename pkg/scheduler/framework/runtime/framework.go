@@ -2052,6 +2052,11 @@ func (f *frameworkImpl) SignPodWithClusterState(ctx context.Context, pod *v1.Pod
 	return framework.SignPodWithClusterState(ctx, f.clusterStateSignPlugins, pod)
 }
 
+// HasClusterStateSignPlugins reports whether the profile signs pods' cluster state.
+func (f *frameworkImpl) HasClusterStateSignPlugins() bool {
+	return len(f.clusterStateSignPlugins) > 0
+}
+
 // PreScoreExtensionPlugins returns the plugins with PreScoreExtensions that are enabled at both
 // PreScore and Score.
 func (f *frameworkImpl) PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider {

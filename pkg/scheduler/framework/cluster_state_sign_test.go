@@ -19,6 +19,8 @@ package framework
 import (
 	"context"
 	"encoding/json"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -176,5 +178,76 @@ func TestClusterStateMemo(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Errorf("signed %d times over three attempts, want 3", calls)
+	}
+}
+
+// TestClusterStateMemoConcurrentFirstResolution resolves a memo for the first time from the
+// original state and its clones at once, as parallel Filter and Score calls do.
+func TestClusterStateMemoConcurrentFirstResolution(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	var calls atomic.Int32
+	state := NewCycleState()
+	InstallClusterStateMemo(state, func(context.Context) (fwk.PodSignature, ClusterStateFragments) {
+		calls.Add(1)
+		return fwk.PodSignature("s1"), ClusterStateFragments{"k": "s1"}
+	})
+	states := []fwk.CycleState{state}
+	for range 7 {
+		states = append(states, state.Clone())
+	}
+
+	var wg sync.WaitGroup
+	got := make([]fwk.PodSignature, 4*len(states))
+	for i := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := states[i%len(states)]
+			if i%2 == 0 {
+				got[i], _, _ = ResolveClusterState(ctx, s)
+			} else if v, ok := ResolveClusterStateFragment(ctx, s, "k"); ok {
+				got[i] = fwk.PodSignature(v.(string))
+			}
+		}()
+	}
+	wg.Wait()
+
+	if n := calls.Load(); n != 1 {
+		t.Errorf("signed %d times, want 1", n)
+	}
+	for i, sig := range got {
+		if string(sig) != "s1" {
+			t.Errorf("resolution %d: got %q, want s1", i, sig)
+		}
+	}
+}
+
+func TestClusterStateMemoTypedNilCycleState(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	var cs *CycleState
+	var state fwk.CycleState = cs
+	if _, _, ok := ResolveClusterState(ctx, state); ok {
+		t.Error("resolved a memo from a nil *CycleState")
+	}
+	if _, ok := ResolveClusterStateFragment(ctx, state, "k"); ok {
+		t.Error("resolved a fragment from a nil *CycleState")
+	}
+	DropClusterStateMemo(state)
+	DropClusterStateMemo(nil)
+}
+
+func TestDropClusterStateMemo(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	state := NewCycleState()
+	InstallClusterStateMemo(state, func(context.Context) (fwk.PodSignature, ClusterStateFragments) {
+		return fwk.PodSignature("s1"), nil
+	})
+	clone := state.Clone()
+	DropClusterStateMemo(clone)
+	if _, _, ok := ResolveClusterState(ctx, clone); ok {
+		t.Error("resolved a dropped memo")
+	}
+	if _, _, ok := ResolveClusterState(ctx, state); !ok {
+		t.Error("dropping the memo from a clone dropped it from the original")
 	}
 }

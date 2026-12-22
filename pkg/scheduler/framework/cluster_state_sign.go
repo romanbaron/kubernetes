@@ -26,8 +26,8 @@ import (
 	fwk "k8s.io/kube-scheduler/framework"
 )
 
-// ClusterStateFragments are the cluster-state fragment values by key that a cluster-state
-// signature was built from.
+// ClusterStateFragments are the cluster-state fragment values by key that the cluster-state sign
+// plugins returned for a pod, including those returned by plugins that couldn't sign it.
 type ClusterStateFragments map[string]any
 
 // SignPodWithClusterState combines the cluster-state fragments of plugins for pod. It returns a nil
@@ -100,8 +100,25 @@ func InstallClusterStateMemo(state fwk.CycleState, sign func(ctx context.Context
 	state.Write(clusterStateMemoKey, &clusterStateMemo{sign: sign})
 }
 
-func readClusterStateMemo(state fwk.CycleState) *clusterStateMemo {
+// DropClusterStateMemo removes the cluster-state memo from state, so that state can't carry an
+// attempt's cluster state beyond that attempt.
+func DropClusterStateMemo(state fwk.CycleState) {
+	if isNilCycleState(state) {
+		return
+	}
+	state.Delete(clusterStateMemoKey)
+}
+
+func isNilCycleState(state fwk.CycleState) bool {
 	if state == nil {
+		return true
+	}
+	cs, ok := state.(*CycleState)
+	return ok && cs == nil
+}
+
+func readClusterStateMemo(state fwk.CycleState) *clusterStateMemo {
+	if isNilCycleState(state) {
 		return nil
 	}
 	data, err := state.Read(clusterStateMemoKey)
@@ -113,7 +130,8 @@ func readClusterStateMemo(state fwk.CycleState) *clusterStateMemo {
 }
 
 // ResolveClusterState returns the attempt's cluster-state signature and fragments, signing them
-// on first use. ok is false if no memo is installed in state.
+// on first use. ok is false if no memo is installed in state. The signature and fragments are
+// shared by every caller in the attempt and must not be modified.
 func ResolveClusterState(ctx context.Context, state fwk.CycleState) (signature fwk.PodSignature, fragments ClusterStateFragments, ok bool) {
 	m := readClusterStateMemo(state)
 	if m == nil {
@@ -125,7 +143,8 @@ func ResolveClusterState(ctx context.Context, state fwk.CycleState) (signature f
 
 // ResolveClusterStateFragment returns the attempt's cluster-state fragment for key, signing the
 // cluster state on first use. The fragment is returned even if the pod can't be signed. ok is
-// false if no memo is installed in state or no plugin returned the key.
+// false if no memo is installed in state or no plugin returned the key. The value is shared by
+// every caller in the attempt and must not be modified.
 func ResolveClusterStateFragment(ctx context.Context, state fwk.CycleState, key string) (value any, ok bool) {
 	_, fragments, installed := ResolveClusterState(ctx, state)
 	if !installed {

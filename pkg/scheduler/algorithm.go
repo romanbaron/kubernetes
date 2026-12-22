@@ -357,6 +357,9 @@ func (a *SchedulingAlgorithm) findNodesThatFitPod(ctx context.Context, schedFram
 		framework.InstallClusterStateMemo(state, func(ctx context.Context) (fwk.PodSignature, framework.ClusterStateFragments) {
 			return schedFramework.SignPodWithClusterState(ctx, pod)
 		})
+	} else {
+		// A memo left by an earlier attempt with this state would hand plugins stale cluster state.
+		framework.DropClusterStateMemo(state)
 	}
 	preFilterOutcome, status := a.prefilterNodes(ctx, schedFramework, state, pod)
 	diagnosis := preFilterOutcome.diagnosis

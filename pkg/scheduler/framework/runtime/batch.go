@@ -46,7 +46,7 @@ type batchHandle interface {
 	RunPreScorePluginsExcept(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo, except sets.Set[string]) *fwk.Status
 	runRawScorePluginsWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
 	normalizeScoresWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, scores []fwk.NodePluginScores) *fwk.Status
-	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments)
+	HasClusterStateSignPlugins() bool
 	PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider
 	RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status
 	NormalizePluginScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, scores []fwk.NodePluginScores) *fwk.Status
@@ -74,7 +74,8 @@ type OpportunisticBatch struct {
 
 type batchState struct {
 	signature fwk.PodSignature
-	// clusterSignature is the first pod's cluster-state signature, signed after it was scored.
+	// clusterSignature is the first pod's cluster-state signature, from its attempt's memo: the
+	// cluster state its PreFilter and PreScore read.
 	clusterSignature fwk.PodSignature
 	sortedNodes      framework.SortedScoredNodes
 	creationTime     time.Time
@@ -374,13 +375,19 @@ func (b *OpportunisticBatch) batchStateCompatible(ctx context.Context, pod *v1.P
 }
 
 // clusterSignature returns the pod's cluster-state signature from the attempt's memo in state.
-// Without a memo, it signs the cluster state now.
+// Without a memo it returns nil, which refuses the batch, unless the profile signs no cluster
+// state: signing the listers now could key the batch by a cluster state that the pod's PreFilter
+// and PreScore didn't see.
 func (b *OpportunisticBatch) clusterSignature(ctx context.Context, state fwk.CycleState, pod *v1.Pod) fwk.PodSignature {
 	if signature, _, ok := framework.ResolveClusterState(ctx, state); ok {
 		return signature
 	}
-	signature, _ := b.handle.SignPodWithClusterState(ctx, pod)
-	return signature
+	if b.handle.HasClusterStateSignPlugins() {
+		klog.FromContext(ctx).V(4).Info("OpportunisticBatch found no cluster-state memo for the scheduling attempt",
+			"profile", b.handle.ProfileName(), "pod", klog.KObj(pod))
+		return nil
+	}
+	return fwk.PodSignature{}
 }
 
 // refreshHintCandidates checks if the last chosen node is still feasible for the new pod,
@@ -456,6 +463,9 @@ func (b *OpportunisticBatch) initPreScoreExtensions(state fwk.CycleState) bool {
 	}
 	if len(b.state.extensions) > 0 {
 		b.state.cycleState = state.Clone()
+		// The clone outlives the first pod's attempt, so it must not keep that attempt's cluster
+		// state.
+		framework.DropClusterStateMemo(b.state.cycleState)
 		b.state.needsRescore = sets.New[string]()
 	}
 	return true
