@@ -825,11 +825,11 @@ type SignPlugin interface {
 // signatures are equal.
 type ClusterStateSignPlugin interface {
 	SignPlugin
-	// SignPodWithClusterState returns the cluster facts that decide how the plugin treats pod,
-	// read from the scheduler's snapshot and listers at the time of the call. Because cluster
-	// state can change while a pod waits in the queue, results must not be cached on the pod.
-	// It must be cheap: no walks over all nodes or pods. A non-success status means the pod
-	// can't be compared with others.
+	// SignPodWithClusterState returns only the cluster-dependent facts that decide how the plugin
+	// treats pod, read from the scheduler's snapshot and listers at the time of the call (it does
+	// not repeat SignPod's fragments). Because cluster state can change while a pod waits in the
+	// queue, results must not be cached on the pod. It must be cheap: no walks over all nodes or
+	// pods. A non-success status means the pod can't be compared with others.
 	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) ([]SignFragment, *Status)
 }
 
