@@ -57,28 +57,31 @@ const (
 // frameworkImpl is the component responsible for initializing and running scheduler
 // plugins.
 type frameworkImpl struct {
-	registry                  Registry
-	snapshotSharedLister      fwk.SharedLister
-	mutableSnapshotLister     fwk.MutableSnapshotSharedLister
-	waitingPods               *waitingPodsMap
-	podsInPreBind             *podsInPreBindMap
-	scorePluginWeight         map[string]int
-	preEnqueuePlugins         []fwk.PreEnqueuePlugin
-	enqueueExtensions         []fwk.EnqueueExtensions
-	queueSortPlugins          []fwk.QueueSortPlugin
-	preFilterPlugins          []fwk.PreFilterPlugin
-	filterPlugins             []fwk.FilterPlugin
-	postFilterPlugins         []fwk.PostFilterPlugin
-	preScorePlugins           []fwk.PreScorePlugin
-	scorePlugins              []fwk.ScorePlugin
-	reservePlugins            []fwk.ReservePlugin
-	preBindPlugins            []fwk.PreBindPlugin
-	bindPlugins               []fwk.BindPlugin
-	postBindPlugins           []fwk.PostBindPlugin
-	permitPlugins             []fwk.PermitPlugin
-	batchablePlugins          []fwk.SignPlugin
-	clusterStateSignPlugins   []fwk.ClusterStateSignPlugin
-	batchPreScorePlugins      []framework.BatchPreScorePlugin
+	registry                Registry
+	snapshotSharedLister    fwk.SharedLister
+	mutableSnapshotLister   fwk.MutableSnapshotSharedLister
+	waitingPods             *waitingPodsMap
+	podsInPreBind           *podsInPreBindMap
+	scorePluginWeight       map[string]int
+	preEnqueuePlugins       []fwk.PreEnqueuePlugin
+	enqueueExtensions       []fwk.EnqueueExtensions
+	queueSortPlugins        []fwk.QueueSortPlugin
+	preFilterPlugins        []fwk.PreFilterPlugin
+	filterPlugins           []fwk.FilterPlugin
+	postFilterPlugins       []fwk.PostFilterPlugin
+	preScorePlugins         []fwk.PreScorePlugin
+	scorePlugins            []fwk.ScorePlugin
+	reservePlugins          []fwk.ReservePlugin
+	preBindPlugins          []fwk.PreBindPlugin
+	bindPlugins             []fwk.BindPlugin
+	postBindPlugins         []fwk.PostBindPlugin
+	permitPlugins           []fwk.PermitPlugin
+	batchablePlugins        []fwk.SignPlugin
+	clusterStateSignPlugins []fwk.ClusterStateSignPlugin
+	batchStartValidators    []framework.BatchStartValidator
+	// preScoreExtensionPlugins are the plugins with PreScoreExtensions that are enabled at both
+	// PreScore and Score.
+	preScoreExtensionPlugins  []framework.PreScoreExtensionsProvider
 	podGroupPostFilterPlugins []fwk.PodGroupPostFilterPlugin
 	rankNodesPlugins          []framework.RankNodesPlugin
 	nominationExtensions      []framework.NominationExtensions
@@ -1018,8 +1021,8 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 				if cp, ok := pl.(fwk.ClusterStateSignPlugin); ok {
 					f.clusterStateSignPlugins = append(f.clusterStateSignPlugins, cp)
 				}
-				if pp, ok := pl.(framework.BatchPreScorePlugin); ok {
-					f.batchPreScorePlugins = append(f.batchPreScorePlugins, pp)
+				if v, ok := pl.(framework.BatchStartValidator); ok {
+					f.batchStartValidators = append(f.batchStartValidators, v)
 				}
 			} else {
 				unsupportedPlugins.Insert(pl.Name())
@@ -1031,6 +1034,18 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 	if !f.enableSignatures {
 		f.logger.Info("Disabling signatures for profile because plugins do not support it.",
 			"profile", f.profileName, "plugins", unsupportedPlugins.UnsortedList())
+	}
+
+	// A plugin that only filters has no PreScore state for the batch to update, and one without
+	// Score has nothing to rescore.
+	scoring := sets.New[string]()
+	for _, pl := range f.scorePlugins {
+		scoring.Insert(pl.Name())
+	}
+	for _, pl := range f.preScorePlugins {
+		if p, ok := pl.(framework.PreScoreExtensionsProvider); ok && scoring.Has(pl.Name()) {
+			f.preScoreExtensionPlugins = append(f.preScoreExtensionPlugins, p)
+		}
 	}
 }
 
@@ -1573,8 +1588,8 @@ func (f *frameworkImpl) RunPreScorePlugins(
 }
 
 // RunPreScorePluginsExcept runs PreScore for every plugin not in except. The excepted plugins
-// are expected to have their PreScore state written into state by the caller, so they are not
-// marked as skipped for Score.
+// are not marked as skipped for Score: the caller scores them with the CycleState that holds
+// their PreScore state, or marks them as skipped itself.
 func (f *frameworkImpl) RunPreScorePluginsExcept(
 	ctx context.Context,
 	state fwk.CycleState,
@@ -1670,7 +1685,7 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 				klog.LoggerWithValues(l, "node", klog.ObjectRef{Name: nodeName}),
 			)
 		}
-		rawScores, status := f.runRawScorePlugins(nodeCtx, state, pod, nodeInfo, plugins)
+		rawScores, status := f.runRawScorePlugins(nodeCtx, scoreStates{def: state}, pod, nodeInfo, plugins)
 		if !status.IsSuccess() {
 			errCh.SendWithCancel(status.AsError(), cancel)
 			return
@@ -1690,7 +1705,7 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 		return nil, fwk.AsStatus(fmt.Errorf("running Score plugins: %w", err))
 	}
 
-	status = f.normalizeScores(ctx, state, pod, plugins, allNodePluginScores, pluginToNodeScores)
+	status = f.normalizeScores(ctx, scoreStates{def: state}, pod, plugins, allNodePluginScores, pluginToNodeScores)
 	if !status.IsSuccess() {
 		return nil, status
 	}
@@ -1698,14 +1713,35 @@ func (f *frameworkImpl) RunScorePlugins(ctx context.Context, state fwk.CycleStat
 }
 
 func (f *frameworkImpl) RunRawScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status) {
-	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), state)
+	return f.runRawScorePluginsWithStates(ctx, scoreStates{def: state}, pod, nodeInfo)
+}
+
+// scoreStates routes each score plugin to the CycleState that its Score and NormalizeScore read.
+// Plugins in byPlugin read their own state; all others read def, whose skip set also decides
+// which plugins run.
+type scoreStates struct {
+	def      fwk.CycleState
+	byPlugin map[string]fwk.CycleState
+}
+
+func (s scoreStates) of(plugin string) fwk.CycleState {
+	if state, ok := s.byPlugin[plugin]; ok {
+		return state
+	}
+	return s.def
+}
+
+// runRawScorePluginsWithStates is RunRawScorePlugins with each plugin reading the state that
+// states routes it to.
+func (f *frameworkImpl) runRawScorePluginsWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status) {
+	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), states.def)
 	if len(plugins) == 0 {
 		return nil, nil
 	}
-	return f.runRawScorePlugins(ctx, state, pod, nodeInfo, plugins)
+	return f.runRawScorePlugins(ctx, states, pod, nodeInfo, plugins)
 }
 
-func (f *frameworkImpl) runRawScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
+func (f *frameworkImpl) runRawScorePlugins(ctx context.Context, states scoreStates, pod *v1.Pod,
 	nodeInfo fwk.NodeInfo, plugins []fwk.ScorePlugin) ([]fwk.PluginScore, *fwk.Status) {
 	scores := make([]fwk.PluginScore, 0, len(plugins))
 	for _, pl := range plugins {
@@ -1713,7 +1749,7 @@ func (f *frameworkImpl) runRawScorePlugins(ctx context.Context, state fwk.CycleS
 		if l := klog.FromContext(ctx).V(4); l.Enabled() {
 			plCtx = klog.NewContext(ctx, klog.LoggerWithName(l, pl.Name()))
 		}
-		score, status := f.runScorePlugin(plCtx, pl, state, pod, nodeInfo)
+		score, status := f.runScorePlugin(plCtx, pl, states.of(pl.Name()), pod, nodeInfo)
 		if !status.IsSuccess() {
 			return nil, fwk.AsStatus(fmt.Errorf("plugin %q failed with: %w", pl.Name(), status.AsError()))
 		}
@@ -1724,7 +1760,14 @@ func (f *frameworkImpl) runRawScorePlugins(ctx context.Context, state fwk.CycleS
 
 func (f *frameworkImpl) NormalizeScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
 	scores []fwk.NodePluginScores) *fwk.Status {
-	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), state)
+	return f.normalizeScoresWithStates(ctx, scoreStates{def: state}, pod, scores)
+}
+
+// normalizeScoresWithStates is NormalizeScores with each plugin reading the state that states
+// routes it to.
+func (f *frameworkImpl) normalizeScoresWithStates(ctx context.Context, states scoreStates, pod *v1.Pod,
+	scores []fwk.NodePluginScores) *fwk.Status {
+	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), states.def)
 	if len(plugins) == 0 {
 		for i := range scores {
 			scores[i].Scores = make([]fwk.PluginScore, 0)
@@ -1748,10 +1791,10 @@ func (f *frameworkImpl) NormalizeScores(ctx context.Context, state fwk.CycleStat
 		}
 	}
 
-	return f.normalizeScores(ctx, state, pod, plugins, scores, pluginToNodeScores)
+	return f.normalizeScores(ctx, states, pod, plugins, scores, pluginToNodeScores)
 }
 
-func (f *frameworkImpl) normalizeScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
+func (f *frameworkImpl) normalizeScores(ctx context.Context, states scoreStates, pod *v1.Pod,
 	plugins []fwk.ScorePlugin, scores []fwk.NodePluginScores, pluginToNodeScores map[string]fwk.NodeScoreList) *fwk.Status {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -1771,7 +1814,7 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, state fwk.CycleStat
 		if pl.ScoreExtensions() == nil {
 			return
 		}
-		status := f.runScoreExtension(ctx, pl, state, pod, nodeScoreLists[index])
+		status := f.runScoreExtension(ctx, pl, states.of(pl.Name()), pod, nodeScoreLists[index])
 		if !status.IsSuccess() {
 			err := fmt.Errorf("plugin %q failed with: %w", pl.Name(), status.AsError())
 			errCh.SendWithCancel(err, cancel)
@@ -2002,12 +2045,20 @@ func (f *frameworkImpl) SignPodWithClusterState(ctx context.Context, pod *v1.Pod
 	return framework.SignPodWithClusterState(ctx, f.clusterStateSignPlugins, pod)
 }
 
-func (f *frameworkImpl) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) ([]framework.NamedPreScoreExtension, bool) {
-	return framework.NewBatchPreScoreExtensions(ctx, f.batchPreScorePlugins, state, pod, signed)
+// ValidateBatchStart reports whether the BatchStartValidator plugins let pod start a batch keyed
+// by the cluster-state fragments signed.
+func (f *frameworkImpl) ValidateBatchStart(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) bool {
+	return framework.ValidateBatchStart(ctx, f.batchStartValidators, state, pod, signed)
+}
+
+// PreScoreExtensionPlugins returns the plugins with PreScoreExtensions that are enabled at both
+// PreScore and Score.
+func (f *frameworkImpl) PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider {
+	return f.preScoreExtensionPlugins
 }
 
 // RescorePluginRawScores re-runs one score plugin on the given nodes and replaces that plugin's
-// raw score in scores. nodes[i] must correspond to scores[i].
+// raw score in scores, scoring the nodes in parallel. nodes[i] must correspond to scores[i].
 func (f *frameworkImpl) RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status {
 	pl, err := f.scorePluginByName(pod, pluginName)
 	if err != nil {
@@ -2016,14 +2067,21 @@ func (f *frameworkImpl) RescorePluginRawScores(ctx context.Context, state fwk.Cy
 	if len(nodes) != len(scores) {
 		return fwk.AsStatus(fmt.Errorf("got %d nodes for %d scores", len(nodes), len(scores)))
 	}
-	for i, ni := range nodes {
-		s, status := f.runScorePlugin(ctx, pl, state, pod, ni)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errCh := parallelize.NewResultChannel[error]()
+	f.Parallelizer().Until(ctx, len(nodes), func(i int) {
+		s, status := f.runScorePlugin(ctx, pl, state, pod, nodes[i])
 		if !status.IsSuccess() {
-			return fwk.AsStatus(fmt.Errorf("plugin %q failed with: %w", pluginName, status.AsError()))
+			errCh.SendWithCancel(fmt.Errorf("plugin %q failed on node %q with: %w", pluginName, scores[i].Name, status.AsError()), cancel)
+			return
 		}
 		if !setScore(scores[i].RawScores, pluginName, s) {
-			return fwk.AsStatus(fmt.Errorf("node %q has no cached raw score for plugin %q", scores[i].Name, pluginName))
+			errCh.SendWithCancel(fmt.Errorf("node %q has no cached raw score for plugin %q", scores[i].Name, pluginName), cancel)
 		}
+	}, metrics.Score)
+	if err := errCh.Receive(); err != nil {
+		return fwk.AsStatus(err)
 	}
 	return nil
 }

@@ -18,16 +18,20 @@ package runtime
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 )
@@ -46,22 +50,21 @@ func (h clusterStateHandle) SignPodWithClusterState(ctx context.Context, pod *v1
 	return framework.SignPodWithClusterState(ctx, plugins, pod)
 }
 
-func (h clusterStateHandle) NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) ([]framework.NamedPreScoreExtension, bool) {
-	plugins := make([]framework.BatchPreScorePlugin, len(h.plugins))
+func (h clusterStateHandle) ValidateBatchStart(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) bool {
+	plugins := make([]framework.BatchStartValidator, len(h.plugins))
 	for i, pl := range h.plugins {
 		plugins[i] = pl
 	}
-	return framework.NewBatchPreScoreExtensions(ctx, plugins, state, pod, signed)
+	return framework.ValidateBatchStart(ctx, plugins, state, pod, signed)
 }
 
 // fakeClusterStatePlugin signs value as its cluster state; tests change value to change the
 // cluster state between pods.
 type fakeClusterStatePlugin struct {
-	name         string
-	value        string
-	refuseSign   bool
-	refuseExtend bool
-	ext          framework.BatchPreScoreExtension
+	name           string
+	value          string
+	refuseSign     bool
+	refuseValidate bool
 }
 
 func (pl *fakeClusterStatePlugin) Name() string { return pl.name }
@@ -77,29 +80,185 @@ func (pl *fakeClusterStatePlugin) SignPodWithClusterState(context.Context, *v1.P
 	return []fwk.SignFragment{{Key: pl.name, Value: pl.value}}, nil
 }
 
-func (pl *fakeClusterStatePlugin) NewBatchPreScoreExtension(context.Context, fwk.CycleState, *v1.Pod, framework.ClusterStateFragments) (framework.BatchPreScoreExtension, bool) {
-	return pl.ext, !pl.refuseExtend
-}
-
-// fakePreScoreExtension records placements and hands configurableScorePlugin the PreScore state it
-// needs.
-type fakePreScoreExtension struct {
-	nodes  []string
-	placed []string
-}
-
-var _ framework.BatchPreScoreExtension = &fakePreScoreExtension{}
-
-func (e *fakePreScoreExtension) AddPod(_ context.Context, placed *v1.Pod, node fwk.NodeInfo) {
-	e.placed = append(e.placed, placed.Name+"@"+node.Node().Name)
-}
-
-func (e *fakePreScoreExtension) WritePreScoreState(state fwk.CycleState) {
-	seen := preScoreSeenNodes{}
-	for _, n := range e.nodes {
-		seen[n] = struct{}{}
+func (pl *fakeClusterStatePlugin) ValidateBatchStart(context.Context, fwk.CycleState, *v1.Pod, framework.ClusterStateFragments) *fwk.Status {
+	if pl.refuseValidate {
+		return fwk.NewStatus(fwk.Unschedulable, "refused")
 	}
-	state.Write(preScoreStateKey, seen)
+	return nil
+}
+
+const extScoreName = "extScore"
+
+const extStateKey fwk.StateKey = extScoreName + "/penalty"
+
+// extState is extScorePlugin's PreScore state: a raw score penalty per node.
+type extState struct {
+	penalty map[string]int64
+}
+
+func (s *extState) Clone() fwk.StateData {
+	c := &extState{penalty: make(map[string]int64, len(s.penalty))}
+	for k, v := range s.penalty {
+		c.penalty[k] = v
+	}
+	return c
+}
+
+// extScorePlugin is a score plugin with PreScoreExtensions, like PodTopologySpread: placing a pod
+// penalizes the placed node and, unless hostnameOnly, every other node in its zone. Score and
+// NormalizeScore fail without its PreScore state, so routing them to a state without it is caught.
+type extScorePlugin struct {
+	zones        map[string]string
+	hostnameOnly bool
+	// initial is the penalty PreScore starts from.
+	initial        map[string]int64
+	skipPreScore   bool
+	addPodStatus   *fwk.Status
+	mu             sync.Mutex
+	preScoreCalls  int
+	scoredNodes    []string
+	placed         []string
+	normalizeCalls int
+}
+
+var (
+	_ framework.PreScoreExtensionsProvider = &extScorePlugin{}
+	_ fwk.ScorePlugin                      = &extScorePlugin{}
+	_ fwk.FilterPlugin                     = &extScorePlugin{}
+)
+
+func (pl *extScorePlugin) Name() string { return extScoreName }
+
+func (pl *extScorePlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	return nil, nil
+}
+
+func (pl *extScorePlugin) Filter(context.Context, fwk.CycleState, *v1.Pod, fwk.NodeInfo) *fwk.Status {
+	return nil
+}
+
+func (pl *extScorePlugin) PreScore(_ context.Context, state fwk.CycleState, _ *v1.Pod, _ []fwk.NodeInfo) *fwk.Status {
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	pl.preScoreCalls++
+	if pl.skipPreScore {
+		return fwk.NewStatus(fwk.Skip)
+	}
+	s := &extState{penalty: map[string]int64{}}
+	for k, v := range pl.initial {
+		s.penalty[k] = v
+	}
+	state.Write(extStateKey, s)
+	return nil
+}
+
+func readExtState(state fwk.CycleState) (*extState, *fwk.Status) {
+	c, err := state.Read(extStateKey)
+	if err != nil {
+		return nil, fwk.AsStatus(fmt.Errorf("reading %q: %w", extStateKey, err))
+	}
+	return c.(*extState), nil
+}
+
+func (pl *extScorePlugin) Score(_ context.Context, state fwk.CycleState, _ *v1.Pod, nodeInfo fwk.NodeInfo) (int64, *fwk.Status) {
+	pl.mu.Lock()
+	pl.scoredNodes = append(pl.scoredNodes, nodeInfo.Node().Name)
+	pl.mu.Unlock()
+	s, status := readExtState(state)
+	if status != nil {
+		return 0, status
+	}
+	return s.penalty[nodeInfo.Node().Name], nil
+}
+
+func (pl *extScorePlugin) ScoreExtensions() fwk.ScoreExtensions { return pl }
+
+func (pl *extScorePlugin) NormalizeScore(_ context.Context, state fwk.CycleState, _ *v1.Pod, scores fwk.NodeScoreList) *fwk.Status {
+	pl.mu.Lock()
+	pl.normalizeCalls++
+	pl.mu.Unlock()
+	if _, status := readExtState(state); status != nil {
+		return status
+	}
+	for i := range scores {
+		scores[i].Score = max(0, fwk.MaxNodeScore-scores[i].Score)
+	}
+	return nil
+}
+
+func (pl *extScorePlugin) PreScoreExtensions() framework.PreScoreExtensions {
+	return extScoreExtensions{pl}
+}
+
+type extScoreExtensions struct {
+	pl *extScorePlugin
+}
+
+func (e extScoreExtensions) AddPod(_ context.Context, state fwk.CycleState, placed *v1.Pod, nodeInfo fwk.NodeInfo) (bool, *fwk.Status) {
+	pl := e.pl
+	node := nodeInfo.Node().Name
+	pl.placed = append(pl.placed, placed.Name+"@"+node)
+	if pl.addPodStatus != nil {
+		return false, pl.addPodStatus
+	}
+	s, status := readExtState(state)
+	if status != nil {
+		return false, status
+	}
+	if pl.hostnameOnly {
+		s.penalty[node] += 10
+		return false, nil
+	}
+	for n, zone := range pl.zones {
+		if zone == pl.zones[node] {
+			s.penalty[n] += 10
+		}
+	}
+	return true, nil
+}
+
+// newExtBatchTestFramework registers ext and, if not nil, other, which has no PreScoreExtensions.
+// extScorePlugin implements fwk.SignPlugin, but batchTest doesn't, so signatures are disabled;
+// the tests pass signatures to the batch directly.
+// extPoints lists the extension points ext is enabled at; nil means PreScore and Score.
+func newExtBatchTestFramework(ctx context.Context, ext *extScorePlugin, other *configurableScorePlugin, extPoints ...string) (*frameworkImpl, *sharedLister, error) {
+	r := Registry{
+		"batchTest":     newBatchTestPlugin,
+		queueSortPlugin: newQueueSortPlugin,
+		bindPlugin:      newBindPlugin,
+		extScoreName:    func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) { return ext, nil },
+	}
+	plugins := &config.Plugins{}
+	plugins.QueueSort.Enabled = []config.Plugin{{Name: queueSortPlugin}}
+	plugins.Bind.Enabled = []config.Plugin{{Name: bindPlugin}}
+	// batchTest lets blockingPod block its node for later pods.
+	plugins.Filter.Enabled = []config.Plugin{{Name: "batchTest"}}
+	if extPoints == nil {
+		extPoints = []string{"PreScore", "Score"}
+	}
+	for _, point := range extPoints {
+		switch point {
+		case "Filter":
+			plugins.Filter.Enabled = append(plugins.Filter.Enabled, config.Plugin{Name: extScoreName})
+		case "PreScore":
+			plugins.PreScore.Enabled = append(plugins.PreScore.Enabled, config.Plugin{Name: extScoreName})
+		case "Score":
+			plugins.Score.Enabled = append(plugins.Score.Enabled, config.Plugin{Name: extScoreName, Weight: 1})
+		default:
+			return nil, nil, fmt.Errorf("unsupported extension point %q", point)
+		}
+	}
+	if other != nil {
+		r["configurableScore"] = func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) { return other, nil }
+		plugins.PreScore.Enabled = append(plugins.PreScore.Enabled, config.Plugin{Name: "configurableScore"})
+		plugins.Score.Enabled = append(plugins.Score.Enabled, config.Plugin{Name: "configurableScore", Weight: 1})
+	}
+	lister := &sharedLister{nodes: nodeInfoLister{}}
+	f, err := NewFramework(ctx, r, &config.KubeSchedulerProfile{Plugins: plugins}, WithSnapshotSharedLister(lister))
+	if err != nil {
+		return nil, nil, err
+	}
+	return f.(*frameworkImpl), lister, nil
 }
 
 func testNodeInfo(name string, pods ...*v1.Pod) fwk.NodeInfo {
@@ -116,6 +275,23 @@ func nonBlockingPod(name string) *v1.Pod {
 	return &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(nonBlockingPodID(name))}}
 }
 
+// pluginScore is a plugin's raw and normalized score on a cached node.
+type pluginScore struct {
+	plugin      string
+	raw, scored int64
+}
+
+// cachedNode builds a cached node's scores as a full scoring cycle leaves them, with weight 1.
+func cachedNode(name string, scores ...pluginScore) fwk.NodePluginScores {
+	ns := fwk.NodePluginScores{Name: name}
+	for _, s := range scores {
+		ns.RawScores = append(ns.RawScores, fwk.PluginScore{Name: s.plugin, Score: s.raw})
+		ns.Scores = append(ns.Scores, fwk.PluginScore{Name: s.plugin, Score: s.scored})
+		ns.TotalScore += s.scored
+	}
+	return ns
+}
+
 func scoredNode(name string, score int64) fwk.NodePluginScores {
 	return fwk.NodePluginScores{
 		Name:       name,
@@ -126,14 +302,14 @@ func scoredNode(name string, score int64) fwk.NodePluginScores {
 }
 
 // TestBatchCreationClusterState covers what the batch does when the first pod's cluster state
-// can't be signed or a PreScore extension can't be built for it.
+// can't be signed or a plugin refuses to let it start a batch.
 func TestBatchCreationClusterState(t *testing.T) {
 	tests := []struct {
-		name         string
-		refuseSign   bool
-		refuseExtend bool
-		wantBatch    bool
-		wantStore    map[string]int
+		name           string
+		refuseSign     bool
+		refuseValidate bool
+		wantBatch      bool
+		wantStore      map[string]int
 	}{
 		{
 			name:      "cluster state signed",
@@ -146,9 +322,9 @@ func TestBatchCreationClusterState(t *testing.T) {
 			wantStore:  map[string]int{metrics.StoreResultBatchRefused: 1},
 		},
 		{
-			name:         "PreScore extension refused for the first pod",
-			refuseExtend: true,
-			wantStore:    map[string]int{metrics.StoreResultBatchRefused: 1},
+			name:           "batch start refused for the first pod",
+			refuseValidate: true,
+			wantStore:      map[string]int{metrics.StoreResultBatchRefused: 1},
 		},
 	}
 	for _, tt := range tests {
@@ -158,7 +334,7 @@ func TestBatchCreationClusterState(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create framework: %v", err)
 			}
-			pl := &fakeClusterStatePlugin{name: "fake", refuseSign: tt.refuseSign, refuseExtend: tt.refuseExtend}
+			pl := &fakeClusterStatePlugin{name: "fake", refuseSign: tt.refuseSign, refuseValidate: tt.refuseValidate}
 			batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, false, time.Minute)
 
 			resetBatchMetrics()
@@ -230,33 +406,88 @@ func TestBatchClusterStateSignature(t *testing.T) {
 	}
 }
 
-func TestBatchPreScoreExtension(t *testing.T) {
+func TestPreScoreExtensionsRegistration(t *testing.T) {
 	tests := []struct {
-		name        string
-		dropPrevPod bool
+		name           string
+		extPoints      []string
+		wantRegistered bool
+	}{
+		{name: "PreScore and Score", extPoints: []string{"PreScore", "Score"}, wantRegistered: true},
+		{name: "Filter only", extPoints: []string{"Filter"}},
+		{name: "Filter and PreScore, no Score", extPoints: []string{"Filter", "PreScore"}},
+		{name: "Score only", extPoints: []string{"Score"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			f, _, err := newExtBatchTestFramework(ctx, &extScorePlugin{}, nil, tt.extPoints...)
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+			var got []string
+			for _, pl := range f.PreScoreExtensionPlugins() {
+				got = append(got, pl.Name())
+			}
+			var want []string
+			if tt.wantRegistered {
+				want = []string{extScoreName}
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("registered PreScoreExtensions plugins (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestBatchPreScoreExtensions runs a batch with a PreScoreExtensions plugin (extScore) and a plugin
+// without (configurableScore). n1 and n2 share a zone. The first pod lands on n1; the batch caches
+// n2 ahead of n3. A placement that penalizes the whole zone (rescoreOtherNodes) puts n3 ahead; one
+// that penalizes only n1 leaves n2 ahead without rescoring the cached nodes.
+func TestBatchPreScoreExtensions(t *testing.T) {
+	tests := []struct {
+		name         string
+		hostnameOnly bool
+		dropPrevPod  bool
 		// prevNodeFeasible uses pods that don't block their node, so the previous node is
 		// rescored instead of rejected.
 		prevNodeFeasible bool
 		// podGroupCycle schedules the second pod in the same cycle, as in a PodGroup cycle.
 		podGroupCycle bool
 		wantHint      string
+		// wantScored are the nodes extScore scored while providing the hint.
+		wantScored    []string
 		wantFlush     map[string]int
 		wantRescores  int
 		wantPlacedEnd []string
 	}{
 		{
-			// Cached n2 ranks above n3; the rescored nodes reverse that.
-			name:          "rescoring re-ranks the cached nodes when the last node is rejected",
+			name:          "zone placement re-ranks the cached nodes when the last node is rejected",
 			wantHint:      "n3",
+			wantScored:    []string{"n2", "n3"},
 			wantPlacedEnd: []string{"pod1@n1", "pod2@n3"},
 		},
 		{
-			// n1 is rescored with the extension's state; the extension plugin's PreScore must not run.
-			name:             "rescoring re-ranks the cached nodes when the last node stays feasible",
+			name:          "hostname placement skips rescoring the cached nodes when the last node is rejected",
+			hostnameOnly:  true,
+			wantHint:      "n2",
+			wantPlacedEnd: []string{"pod1@n1", "pod2@n2"},
+		},
+		{
+			name:             "zone placement re-ranks the cached nodes when the last node stays feasible",
 			prevNodeFeasible: true,
 			wantHint:         "n3",
+			wantScored:       []string{"n1", "n2", "n3"},
 			wantRescores:     1,
 			wantPlacedEnd:    []string{"pod1@n1", "pod2@n3"},
+		},
+		{
+			name:             "hostname placement rescores only the last node when it stays feasible",
+			hostnameOnly:     true,
+			prevNodeFeasible: true,
+			wantHint:         "n2",
+			wantScored:       []string{"n1"},
+			wantRescores:     1,
+			wantPlacedEnd:    []string{"pod1@n1", "pod2@n2"},
 		},
 		{
 			name:          "previous pod missing from the snapshot flushes the batch",
@@ -275,14 +506,17 @@ func TestBatchPreScoreExtension(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, ctx := ktesting.NewTestContext(t)
-			scorePl := &configurableScorePlugin{scoreByNode: map[string]int64{"n2": 1, "n3": 9}}
-			testFwk, lister, err := newBatchTestFramework(ctx, scorePl, nil)
+			ext := &extScorePlugin{
+				zones:        map[string]string{"n1": "a", "n2": "a", "n3": "b"},
+				hostnameOnly: tt.hostnameOnly,
+				initial:      map[string]int64{"n3": 5},
+			}
+			other := &configurableScorePlugin{}
+			f, lister, err := newExtBatchTestFramework(ctx, ext, other)
 			if err != nil {
 				t.Fatalf("Failed to create framework: %v", err)
 			}
-			ext := &fakePreScoreExtension{nodes: []string{"n1", "n2", "n3"}}
-			pl := &fakeClusterStatePlugin{name: "configurableScore", ext: ext}
-			batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, tt.podGroupCycle, time.Minute)
+			batch := newOpportunisticBatch(f, tt.podGroupCycle, time.Minute)
 
 			newPod := blockingPod
 			if tt.prevNodeFeasible {
@@ -290,12 +524,29 @@ func TestBatchPreScoreExtension(t *testing.T) {
 			}
 			pod1 := newPod("pod1")
 			lister.nodes = nodeInfoLister{testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+			// configurableScore's PreScore sees n2 and n3 only, so its NormalizeScore fails on n1
+			// if it is ever handed the batch's CycleState instead of the pod's own.
+			firstState := framework.NewCycleState()
+			if status := f.RunPreScorePlugins(ctx, firstState, pod1, []fwk.NodeInfo{testNodeInfo("n2"), testNodeInfo("n3")}); !status.IsSuccess() {
+				t.Fatalf("PreScore: %v", status)
+			}
 			sig := fwk.PodSignature("sig")
-			cached := framework.NewSortedScoredNodes([]fwk.NodePluginScores{scoredNode("n2", 5), scoredNode("n3", 1)})
-			batch.StoreScheduleResults(ctx, pod1, framework.NewCycleState(), sig, "", "n1", cached, 1)
-			scorePl.preScoreCalls = 0
+			cached := framework.NewSortedScoredNodes([]fwk.NodePluginScores{
+				cachedNode("n2", pluginScore{extScoreName, 0, 100}, pluginScore{"configurableScore", 0, 0}),
+				cachedNode("n3", pluginScore{extScoreName, 5, 95}, pluginScore{"configurableScore", 0, 0}),
+			})
+			batch.StoreScheduleResults(ctx, pod1, firstState, sig, "", "n1", cached, 1)
+			if batch.state == nil {
+				t.Fatal("no batch was created")
+			}
 			if diff := cmp.Diff([]string{"pod1@n1"}, ext.placed); diff != "" {
 				t.Fatalf("placements after batch creation (-want,+got):\n%s", diff)
+			}
+			if got, want := batch.state.needsRescore.Has(extScoreName), !tt.hostnameOnly; got != want {
+				t.Errorf("rescore pending after the first placement: got %v, want %v", got, want)
+			}
+			if s, _ := readExtState(firstState); s.penalty["n1"] != 0 {
+				t.Errorf("AddPod changed the first pod's CycleState: %v", s.penalty)
 			}
 
 			n1 := testNodeInfo("n1", pod1)
@@ -305,6 +556,7 @@ func TestBatchPreScoreExtension(t *testing.T) {
 			lister.nodes = nodeInfoLister{n1, testNodeInfo("n2"), testNodeInfo("n3")}
 
 			resetBatchMetrics()
+			ext.scoredNodes = nil
 			pod2 := newPod("pod2")
 			cycle := int64(2)
 			if tt.podGroupCycle {
@@ -314,22 +566,173 @@ func TestBatchPreScoreExtension(t *testing.T) {
 			if hint != tt.wantHint {
 				t.Fatalf("hint: got %q, want %q", hint, tt.wantHint)
 			}
-			if scorePl.preScoreCalls != 0 {
-				t.Errorf("the extension plugin's PreScore ran %d times, want 0", scorePl.preScoreCalls)
+			if ext.preScoreCalls != 1 {
+				t.Errorf("extScore's PreScore ran %d times, want only for the first pod", ext.preScoreCalls)
+			}
+			if diff := cmp.Diff(tt.wantScored, ext.scoredNodes, cmpSortStrings); diff != "" {
+				t.Errorf("nodes extScore scored (-want,+got):\n%s", diff)
 			}
 			var wantAttempts map[string]int
 			if hint == "" {
 				wantAttempts = map[string]int{metrics.BatchAttemptNoHint: 1}
 			} else {
+				if batch.state.needsRescore.Len() != 0 {
+					t.Errorf("rescore still pending after rescoring: %v", batch.state.needsRescore)
+				}
+				// configurableScore must not have written its PreScore state into the batch's.
+				if seen, err := batch.state.cycleState.Read(preScoreStateKey); err != nil || len(seen.(preScoreSeenNodes)) != 2 {
+					t.Errorf("configurableScore's state in the batch's CycleState: %v, %v", seen, err)
+				}
+				if diff := cmp.Diff(firstState.GetSkipScorePlugins(), batch.state.cycleState.GetSkipScorePlugins()); diff != "" {
+					t.Errorf("the batch's skip set changed (-first pod,+batch):\n%s", diff)
+				}
 				batch.StoreScheduleResults(ctx, pod2, framework.NewCycleState(), sig, hint, hint, nil, cycle)
 				wantAttempts = map[string]int{metrics.BatchAttemptHintUsed: 1}
 			}
-			assertBatchCounters(t, testFwk.ProfileName(), wantAttempts, tt.wantFlush, tt.wantRescores)
+			assertBatchCounters(t, f.ProfileName(), wantAttempts, tt.wantFlush, tt.wantRescores)
 			if diff := cmp.Diff(tt.wantPlacedEnd, ext.placed); diff != "" {
 				t.Errorf("placements (-want,+got):\n%s", diff)
 			}
 		})
 	}
+}
+
+var cmpSortStrings = cmp.Transformer("sort", func(in []string) []string {
+	return sets.List(sets.New(in...))
+})
+
+// TestBatchPreScoreExtensionsSkipped checks that a plugin PreScore skipped for the first pod gets
+// no AddPod calls, isn't run again during the batch and stays skipped for Score.
+func TestBatchPreScoreExtensionsSkipped(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ext := &extScorePlugin{skipPreScore: true}
+	other := &configurableScorePlugin{scoreByNode: map[string]int64{"n1": 1, "n2": 50}}
+	f, lister, err := newExtBatchTestFramework(ctx, ext, other)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	batch := newOpportunisticBatch(f, false, time.Minute)
+
+	pod1 := nonBlockingPod("pod1")
+	nodes := []fwk.NodeInfo{testNodeInfo("n1"), testNodeInfo("n2")}
+	lister.nodes = nodeInfoLister(nodes)
+	firstState := framework.NewCycleState()
+	if status := f.RunPreScorePlugins(ctx, firstState, pod1, nodes); !status.IsSuccess() {
+		t.Fatalf("PreScore: %v", status)
+	}
+	sig := fwk.PodSignature("sig")
+	cached := framework.NewSortedScoredNodes([]fwk.NodePluginScores{cachedNode("n2", pluginScore{"configurableScore", 50, 50})})
+	batch.StoreScheduleResults(ctx, pod1, firstState, sig, "", "n1", cached, 1)
+	if batch.state == nil {
+		t.Fatal("no batch was created")
+	}
+	if !batch.state.skippedExtensions.Has(extScoreName) || batch.hasPreScoreExtensions() {
+		t.Fatalf("extScore must be recorded as skipped, not active: skipped %v, active %v", batch.state.skippedExtensions, batch.state.extensions)
+	}
+
+	lister.nodes = nodeInfoLister{testNodeInfo("n1", pod1), testNodeInfo("n2")}
+	state := framework.NewCycleState()
+	if hint := batch.GetNodeHint(ctx, nonBlockingPod("pod2"), sig, state, 2); hint != "n2" {
+		t.Fatalf("hint: got %q, want n2", hint)
+	}
+	if ext.preScoreCalls != 1 || len(ext.scoredNodes) != 0 || len(ext.placed) != 0 {
+		t.Errorf("extScore ran during the batch: PreScore %d times, scored %v, placed %v", ext.preScoreCalls, ext.scoredNodes, ext.placed)
+	}
+	if !batch.state.skippedExtensions.Has(extScoreName) {
+		t.Error("extScore is no longer recorded as skipped")
+	}
+	if state.GetSkipScorePlugins().Has(extScoreName) {
+		t.Error("the pod's own CycleState was changed by rescoring")
+	}
+}
+
+// TestBatchPreScoreExtensionsAddPodFailure checks that a non-success AddPod drops the batch, both
+// when the batch is created and when a hinted pod is placed.
+func TestBatchPreScoreExtensionsAddPodFailure(t *testing.T) {
+	for _, code := range []fwk.Code{fwk.Skip, fwk.Error} {
+		for _, onHint := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v, on hint %v", code, onHint), func(t *testing.T) {
+				_, ctx := ktesting.NewTestContext(t)
+				ext := &extScorePlugin{zones: map[string]string{"n1": "a", "n2": "a", "n3": "a"}}
+				f, lister, err := newExtBatchTestFramework(ctx, ext, nil)
+				if err != nil {
+					t.Fatalf("Failed to create framework: %v", err)
+				}
+				batch := newOpportunisticBatch(f, false, time.Minute)
+				pod1 := blockingPod("pod1")
+				lister.nodes = nodeInfoLister{testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+				firstState := framework.NewCycleState()
+				if status := f.RunPreScorePlugins(ctx, firstState, pod1, lister.nodes); !status.IsSuccess() {
+					t.Fatalf("PreScore: %v", status)
+				}
+				sig := fwk.PodSignature("sig")
+				cached := framework.NewSortedScoredNodes([]fwk.NodePluginScores{
+					cachedNode("n2", pluginScore{extScoreName, 0, 100}),
+					cachedNode("n3", pluginScore{extScoreName, 0, 100}),
+				})
+				if !onHint {
+					ext.addPodStatus = fwk.NewStatus(code, "injected")
+				}
+				resetBatchMetrics()
+				batch.StoreScheduleResults(ctx, pod1, firstState, sig, "", "n1", cached, 1)
+				if onHint {
+					if batch.state == nil {
+						t.Fatal("no batch was created")
+					}
+					lister.nodes = nodeInfoLister{testNodeInfo("n1", pod1), testNodeInfo("n2"), testNodeInfo("n3")}
+					pod2 := blockingPod("pod2")
+					hint := batch.GetNodeHint(ctx, pod2, sig, framework.NewCycleState(), 2)
+					if hint == "" {
+						t.Fatal("no hint")
+					}
+					ext.addPodStatus = fwk.NewStatus(code, "injected")
+					batch.StoreScheduleResults(ctx, pod2, framework.NewCycleState(), sig, hint, hint, nil, 2)
+				}
+				if batch.state != nil {
+					t.Error("the batch survived a failed AddPod")
+				}
+				wantStore := map[string]int{}
+				wantAttempts := map[string]int{}
+				if onHint {
+					wantStore[metrics.StoreResultStored] = 1
+					wantAttempts[metrics.BatchAttemptHintUsed] = 1
+				}
+				assertStoreResults(t, f.ProfileName(), wantStore)
+				assertBatchCounters(t, f.ProfileName(), wantAttempts, map[string]int{metrics.BatchFlushAddPodError: 1}, 0)
+			})
+		}
+	}
+}
+
+// TestRescorePluginRawScoresError checks that a cached node that a plugin can't
+// score with the batch's PreScore state drops the batch instead of being kept with a stale score.
+func TestRescorePluginRawScoresError(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ext := &extScorePlugin{zones: map[string]string{"n1": "a", "n2": "a"}}
+	f, lister, err := newExtBatchTestFramework(ctx, ext, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	batch := newOpportunisticBatch(f, false, time.Minute)
+	pod1 := blockingPod("pod1")
+	lister.nodes = nodeInfoLister{testNodeInfo("n1"), testNodeInfo("n2")}
+	firstState := framework.NewCycleState()
+	if status := f.RunPreScorePlugins(ctx, firstState, pod1, lister.nodes); !status.IsSuccess() {
+		t.Fatalf("PreScore: %v", status)
+	}
+	sig := fwk.PodSignature("sig")
+	batch.StoreScheduleResults(ctx, pod1, firstState, sig, "", "n1", framework.NewSortedScoredNodes([]fwk.NodePluginScores{cachedNode("n2", pluginScore{extScoreName, 0, 100})}), 1)
+	if batch.state == nil {
+		t.Fatal("no batch was created")
+	}
+	batch.state.cycleState.Delete(extStateKey)
+
+	lister.nodes = nodeInfoLister{testNodeInfo("n1", pod1), testNodeInfo("n2")}
+	resetBatchMetrics()
+	if hint := batch.GetNodeHint(ctx, blockingPod("pod2"), sig, framework.NewCycleState(), 2); hint != "" {
+		t.Errorf("hint: got %q, want none", hint)
+	}
+	assertBatchCounters(t, f.ProfileName(), map[string]int{metrics.BatchAttemptNoHint: 1}, map[string]int{metrics.BatchFlushRescoreError: 1}, 0)
 }
 
 func TestRunPreScorePluginsExcept(t *testing.T) {

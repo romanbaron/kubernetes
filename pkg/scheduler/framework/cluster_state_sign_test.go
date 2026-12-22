@@ -31,7 +31,6 @@ type fakeClusterStatePlugin struct {
 	name      string
 	fragments []fwk.SignFragment
 	refuse    bool
-	ext       BatchPreScoreExtension
 }
 
 func (p *fakeClusterStatePlugin) Name() string { return p.name }
@@ -47,14 +46,12 @@ func (p *fakeClusterStatePlugin) SignPodWithClusterState(context.Context, *v1.Po
 	return p.fragments, nil
 }
 
-func (p *fakeClusterStatePlugin) NewBatchPreScoreExtension(context.Context, fwk.CycleState, *v1.Pod, ClusterStateFragments) (BatchPreScoreExtension, bool) {
-	return p.ext, !p.refuse
+func (p *fakeClusterStatePlugin) ValidateBatchStart(context.Context, fwk.CycleState, *v1.Pod, ClusterStateFragments) *fwk.Status {
+	if p.refuse {
+		return fwk.NewStatus(fwk.Unschedulable, "refused")
+	}
+	return nil
 }
-
-type nopPreScoreExtension struct{}
-
-func (nopPreScoreExtension) AddPod(context.Context, *v1.Pod, fwk.NodeInfo) {}
-func (nopPreScoreExtension) WritePreScoreState(fwk.CycleState)             {}
 
 func TestSignPodWithClusterState(t *testing.T) {
 	tests := []struct {
@@ -121,37 +118,35 @@ func TestSignPodWithClusterState(t *testing.T) {
 	}
 }
 
-func TestNewBatchPreScoreExtensions(t *testing.T) {
+func TestValidateBatchStart(t *testing.T) {
 	tests := []struct {
-		name           string
-		plugins        []BatchPreScorePlugin
-		nilPod         bool
-		wantRefused    bool
-		wantExtensions []string
+		name        string
+		plugins     []BatchStartValidator
+		nilPod      bool
+		wantRefused bool
 	}{
 		{
 			name:   "no plugins",
 			nilPod: true,
 		},
 		{
-			name: "plugins without an extension are skipped",
-			plugins: []BatchPreScorePlugin{
-				&fakeClusterStatePlugin{name: "none"},
-				&fakeClusterStatePlugin{name: "spread", ext: nopPreScoreExtension{}},
+			name: "all plugins accept",
+			plugins: []BatchStartValidator{
+				&fakeClusterStatePlugin{name: "a"},
+				&fakeClusterStatePlugin{name: "b"},
 			},
-			wantExtensions: []string{"spread"},
 		},
 		{
 			name: "one refusing plugin refuses the batch",
-			plugins: []BatchPreScorePlugin{
-				&fakeClusterStatePlugin{name: "spread", ext: nopPreScoreExtension{}},
+			plugins: []BatchStartValidator{
+				&fakeClusterStatePlugin{name: "spread"},
 				&fakeClusterStatePlugin{name: "refuser", refuse: true},
 			},
 			wantRefused: true,
 		},
 		{
-			name:        "extensions needed but no pod to build them from",
-			plugins:     []BatchPreScorePlugin{&fakeClusterStatePlugin{name: "spread", ext: nopPreScoreExtension{}}},
+			name:        "validation needed but no pod to validate",
+			plugins:     []BatchStartValidator{&fakeClusterStatePlugin{name: "spread"}},
 			nilPod:      true,
 			wantRefused: true,
 		},
@@ -163,16 +158,8 @@ func TestNewBatchPreScoreExtensions(t *testing.T) {
 			if tt.nilPod {
 				pod = nil
 			}
-			exts, ok := NewBatchPreScoreExtensions(ctx, tt.plugins, NewCycleState(), pod, ClusterStateFragments{})
-			if ok == tt.wantRefused {
-				t.Fatalf("ok: got %v, want %v", ok, !tt.wantRefused)
-			}
-			var got []string
-			for _, e := range exts {
-				got = append(got, e.Plugin)
-			}
-			if diff := cmp.Diff(tt.wantExtensions, got); diff != "" {
-				t.Errorf("extensions (-want,+got):\n%s", diff)
+			if ok := ValidateBatchStart(ctx, tt.plugins, NewCycleState(), pod, ClusterStateFragments{}); ok == tt.wantRefused {
+				t.Errorf("ok: got %v, want %v", ok, !tt.wantRefused)
 			}
 		})
 	}

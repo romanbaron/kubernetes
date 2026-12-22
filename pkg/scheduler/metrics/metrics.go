@@ -158,6 +158,7 @@ const (
 	BatchFlushNormalizeError       = "normalize_error"
 	BatchFlushClusterStateMismatch = "cluster_state_mismatch"
 	BatchFlushPrevPodMissing       = "previous_pod_missing"
+	BatchFlushAddPodError          = "add_pod_error"
 )
 
 // Values of the "result" label on the PreQueueingHintEvaluations metric.
@@ -434,7 +435,7 @@ func InitMetrics() {
 		&metrics.CounterOpts{
 			Subsystem:      SchedulerSubsystem,
 			Name:           "batch_cache_flushed_total",
-			Help:           "Counts of batch cache flushes by reason and scheduler profile. A flush is counted when an existing batch state is dropped instead of providing a hint. 'pod_skipped' means the previous pod was handled by another profile or failed to schedule, 'pod_nominated' means the pod has a nominated node, 'pod_incompatible' means the pod's signature is missing or differs from the batch's, 'expired' means the state is older than the maximum batch age, 'node_missing' means a node needed to reuse the state is no longer in the snapshot, 'rank_invalidated' means the ranks that order the nodes of the state no longer hold, 'cluster_state_mismatch' means the pod's cluster-state signature is missing or differs from the batch's, 'previous_pod_missing' means the previous batch pod is not on its chosen node while the batch updates PreScore state incrementally, and 'filter_error', 'rank_error', 'prescore_error', 'rescore_error' and 'normalize_error' mean that phase failed while rescoring.",
+			Help:           "Counts of batch cache flushes by reason and scheduler profile. A flush is counted when an existing batch state is dropped instead of providing a hint. 'pod_skipped' means the previous pod was handled by another profile or failed to schedule, 'pod_nominated' means the pod has a nominated node, 'pod_incompatible' means the pod's signature is missing or differs from the batch's, 'expired' means the state is older than the maximum batch age, 'node_missing' means a node needed to reuse the state is no longer in the snapshot, 'rank_invalidated' means the ranks that order the nodes of the state no longer hold, 'cluster_state_mismatch' means the pod's cluster-state signature is missing or differs from the batch's, 'previous_pod_missing' means the previous batch pod is not on its chosen node while the batch updates PreScore state incrementally, 'add_pod_error' means a plugin failed to count a batch pod's placement in the batch's PreScore state, and 'filter_error', 'rank_error', 'prescore_error', 'rescore_error' and 'normalize_error' mean that phase failed while rescoring.",
 			StabilityLevel: metrics.ALPHA,
 		}, []string{"profile", "reason"})
 	StoreScheduleResultsTotal = metrics.NewCounterVec(

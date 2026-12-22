@@ -21,7 +21,6 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
@@ -30,8 +29,10 @@ import (
 )
 
 var (
-	_ fwk.ClusterStateSignPlugin    = &PodTopologySpread{}
-	_ framework.BatchPreScorePlugin = &PodTopologySpread{}
+	_ fwk.ClusterStateSignPlugin           = &PodTopologySpread{}
+	_ framework.BatchStartValidator        = &PodTopologySpread{}
+	_ framework.PreScoreExtensionsProvider = &PodTopologySpread{}
+	_ framework.PreScoreExtensions         = spreadPreScoreExtensions{}
 )
 
 const defaultSelectorSignerName = "PodTopologySpread.DefaultSelector"
@@ -56,27 +57,26 @@ func (pl *PodTopologySpread) SignPodWithClusterState(_ context.Context, pod *v1.
 	return []fwk.SignFragment{{Key: defaultSelectorSignerName, Value: sel.String()}}, nil
 }
 
-// NewBatchPreScoreExtension copies the spread counts from the first pod's PreScore state. It
-// decides from that state which constraints applied, rather than recomputing them, so the counts
-// match the scores that were cached. It accepts only on positive evidence.
+// ValidateBatchStart checks that the first pod's PreScore state was built for the default
+// selector signed into the batch's cluster-state signature. It decides from that state which
+// constraints applied, rather than recomputing them, so the counts the batch updates match the
+// scores that were cached. It accepts only on positive evidence.
 //
-// The batch is keyed by the default selector in signed, which SignPodWithClusterState produced just
-// before. The listers are not read again: a Service changing since then would let the counts
-// disagree with the stored signature. The signed selector must agree with the one PreScore used.
-func (pl *PodTopologySpread) NewBatchPreScoreExtension(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) (framework.BatchPreScoreExtension, bool) {
-	refuse := func(reason string) (framework.BatchPreScoreExtension, bool) {
-		klog.FromContext(ctx).V(5).Info("Pod can't start a batch", "pod", klog.KObj(pod), "reason", reason)
-		return nil, false
+// The listers are not read again: a Service changing since signing would let the counts disagree
+// with the stored signature.
+func (pl *PodTopologySpread) ValidateBatchStart(_ context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) *fwk.Status {
+	refuse := func(reason string) *fwk.Status {
+		return fwk.NewStatus(fwk.Unschedulable, reason)
 	}
 	explicit := len(pod.Spec.TopologySpreadConstraints) > 0
 	if !explicit && len(pl.defaultConstraints) == 0 {
-		return nil, true
+		return nil
 	}
 	var signedSelector string
 	if !explicit {
 		var ok bool
 		if signedSelector, ok = signed[defaultSelectorSignerName].(string); !ok {
-			return refuse("default selector not signed")
+			return refuse("default topology spread selector not signed")
 		}
 	}
 	if state.GetSkipScorePlugins().Has(Name) {
@@ -88,98 +88,81 @@ func (pl *PodTopologySpread) NewBatchPreScoreExtension(ctx context.Context, stat
 		if signedSelector != "" {
 			// PreScore skipped because nothing selected the pod then, so there are no counts
 			// for the selector signed.
-			return refuse("default selector appeared since PreScore")
+			return refuse("default topology spread selector appeared since PreScore")
 		}
 		// No Service or controller selected the pod; the signed empty selector covers it.
-		return nil, true
+		return nil
 	}
 	s, err := getPreScoreState(state)
 	if err != nil || s == nil || len(s.Constraints) == 0 {
 		return refuse("topology spread scoring state unavailable")
 	}
 	if !explicit && s.Constraints[0].Selector.String() != signedSelector {
-		// The batch is keyed by the signed selector; the counts must be for the same one.
-		return refuse("default selector changed since PreScore")
+		return refuse("default topology spread selector changed since PreScore")
 	}
-	return &spreadPreScoreExtension{
-		pl:                   pl,
-		namespace:            pod.Namespace,
-		state:                s.deepCopy(),
-		requiredNodeAffinity: nodeaffinity.GetRequiredNodeAffinity(pod),
-		requireAllTopologies: explicit || !pl.systemDefaulted,
-	}, true
+	return nil
 }
 
 func (pl *PodTopologySpread) defaultSelector(pod *v1.Pod) labels.Selector {
 	return helper.DefaultSelector(pod, pl.services, pl.replicationCtrls, pl.replicaSets, pl.statefulSets)
 }
 
-var _ framework.BatchPreScoreExtension = &spreadPreScoreExtension{}
-
-// spreadPreScoreExtension owns the batch's copy of the spread counts. Placing a batch pod in a
-// domain changes the score of every node in that domain, so the counts are updated per placement
-// and the cached nodes are rescored from them.
-type spreadPreScoreExtension struct {
-	pl *PodTopologySpread
-	// namespace scopes the counts: only pods in this namespace are counted. Batch pods share it,
-	// since the signature includes the namespace.
-	namespace            string
-	state                *preScoreState
-	requiredNodeAffinity nodeaffinity.RequiredNodeAffinity
-	requireAllTopologies bool
+// PreScoreExtensions returns the batch's incremental update of the spread counts.
+func (pl *PodTopologySpread) PreScoreExtensions() framework.PreScoreExtensions {
+	return spreadPreScoreExtensions{pl: pl}
 }
 
-// AddPod applies PreScore's counting rules to a single pod. Hostname counts are not kept in the
-// state; Score reads them from the snapshot.
-func (e *spreadPreScoreExtension) AddPod(ctx context.Context, placed *v1.Pod, nodeInfo fwk.NodeInfo) {
-	node := nodeInfo.Node()
-	if node == nil || placed.Namespace != e.namespace || placed.DeletionTimestamp != nil || e.state.IgnoredNodes.Has(node.Name) {
-		return
+// spreadPreScoreExtensions updates the spread counts in a batch's CycleState. Placing a batch pod
+// in a domain changes the score of every node in that domain.
+type spreadPreScoreExtensions struct {
+	pl *PodTopologySpread
+}
+
+// AddPod applies PreScore's counting rules to placedPod. Batch pods share their signature, which
+// covers the namespace, the constraints and the node inclusion inputs, so placedPod stands in for
+// the pod the counts were built for. Hostname counts are not kept in the state; Score reads them
+// from the snapshot, so they only change the placed node's score.
+func (e spreadPreScoreExtensions) AddPod(ctx context.Context, state fwk.CycleState, placedPod *v1.Pod, nodeInfo fwk.NodeInfo) (bool, *fwk.Status) {
+	s, err := getPreScoreState(state)
+	if err != nil {
+		return false, fwk.AsStatus(err)
 	}
-	if !e.pl.enableNodeInclusionPolicyInPodTopologySpread {
-		if match, _ := e.requiredNodeAffinity.Match(node); !match {
-			return
+	rescoreOtherNodes := false
+	for _, c := range s.Constraints {
+		if c.TopologyKey != v1.LabelHostname {
+			rescoreOtherNodes = true
+			break
 		}
 	}
-	if e.requireAllTopologies && !nodeLabelsMatchSpreadConstraints(node.Labels, e.state.Constraints) {
-		return
+	node := nodeInfo.Node()
+	if node == nil || placedPod.DeletionTimestamp != nil || s.IgnoredNodes.Has(node.Name) {
+		return rescoreOtherNodes, nil
+	}
+	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(placedPod)
+	if !e.pl.enableNodeInclusionPolicyInPodTopologySpread {
+		if match, _ := requiredNodeAffinity.Match(node); !match {
+			return rescoreOtherNodes, nil
+		}
+	}
+	requireAllTopologies := len(placedPod.Spec.TopologySpreadConstraints) > 0 || !e.pl.systemDefaulted
+	if requireAllTopologies && !nodeLabelsMatchSpreadConstraints(node.Labels, s.Constraints) {
+		return rescoreOtherNodes, nil
 	}
 	logger := klog.FromContext(ctx)
-	placedInfo := []fwk.PodInfo{&framework.PodInfo{Pod: placed}}
-	for i, c := range e.state.Constraints {
+	placedInfo := []fwk.PodInfo{&framework.PodInfo{Pod: placedPod}}
+	for i, c := range s.Constraints {
 		if c.TopologyKey == v1.LabelHostname {
 			continue
 		}
 		if e.pl.enableNodeInclusionPolicyInPodTopologySpread &&
-			!c.matchNodeInclusionPolicies(logger, placed, node, e.requiredNodeAffinity, e.pl.enableTaintTolerationComparisonOperators) {
+			!c.matchNodeInclusionPolicies(logger, placedPod, node, requiredNodeAffinity, e.pl.enableTaintTolerationComparisonOperators) {
 			continue
 		}
-		cnt := e.state.TopologyValueToPodCounts[i][node.Labels[c.TopologyKey]]
+		cnt := s.TopologyValueToPodCounts[i][node.Labels[c.TopologyKey]]
 		if cnt == nil {
 			continue
 		}
-		*cnt += int64(countPodsMatchSelector(placedInfo, c.Selector, e.namespace))
+		*cnt += int64(countPodsMatchSelector(placedInfo, c.Selector, placedPod.Namespace))
 	}
-}
-
-func (e *spreadPreScoreExtension) WritePreScoreState(state fwk.CycleState) {
-	state.Write(preScoreStateKey, e.state)
-}
-
-// deepCopy copies the counts, which preScoreState.Clone shares.
-func (s *preScoreState) deepCopy() *preScoreState {
-	c := &preScoreState{
-		Constraints:               s.Constraints,
-		IgnoredNodes:              sets.New(s.IgnoredNodes.UnsortedList()...),
-		TopologyValueToPodCounts:  make([]map[string]*int64, len(s.TopologyValueToPodCounts)),
-		TopologyNormalizingWeight: s.TopologyNormalizingWeight,
-	}
-	for i, m := range s.TopologyValueToPodCounts {
-		c.TopologyValueToPodCounts[i] = make(map[string]*int64, len(m))
-		for k, v := range m {
-			n := *v
-			c.TopologyValueToPodCounts[i][k] = &n
-		}
-	}
-	return c
+	return rescoreOtherNodes, nil
 }

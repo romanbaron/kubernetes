@@ -104,15 +104,38 @@ func fullSignature(ctx context.Context, t *testing.T, p *PodTopologySpread, pod 
 	return b
 }
 
-// newExtension signs the pod's cluster state and builds the extension from those fragments, the
-// way the runtime does when it creates a batch.
-func newExtension(ctx context.Context, t *testing.T, p *PodTopologySpread, state fwk.CycleState, pod *v1.Pod) (framework.BatchPreScoreExtension, bool) {
+// validateBatchStart signs the pod's cluster state and validates the batch start against those
+// fragments, the way the runtime does when it creates a batch.
+func validateBatchStart(ctx context.Context, t *testing.T, p *PodTopologySpread, state fwk.CycleState, pod *v1.Pod) bool {
 	t.Helper()
 	sig, signed := framework.SignPodWithClusterState(ctx, []fwk.ClusterStateSignPlugin{p}, pod)
 	if sig == nil {
 		t.Fatalf("the cluster state of pod %s/%s wasn't signed", pod.Namespace, pod.Name)
 	}
-	return p.NewBatchPreScoreExtension(ctx, state, pod, signed)
+	return p.ValidateBatchStart(ctx, state, pod, signed).IsSuccess()
+}
+
+// addPod counts placed on nodeName in the batch state, the way the runtime does per placement.
+func addPod(ctx context.Context, t *testing.T, p *PodTopologySpread, batchState fwk.CycleState, placed *v1.Pod, nodeName string) bool {
+	t.Helper()
+	nodeInfo, err := p.sharedLister.NodeInfos().Get(nodeName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rescoreOtherNodes, status := p.PreScoreExtensions().AddPod(ctx, batchState, placed, nodeInfo)
+	if !status.IsSuccess() {
+		t.Fatalf("AddPod of %s on %s: %v", placed.Name, nodeName, status)
+	}
+	return rescoreOtherNodes
+}
+
+func mustPreScoreState(t *testing.T, state fwk.CycleState) *preScoreState {
+	t.Helper()
+	s, err := getPreScoreState(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 // setServices replaces the plugin's Service lister with one holding services.
@@ -243,7 +266,7 @@ func TestSignPodWithClusterState(t *testing.T) {
 	}
 }
 
-func TestNewBatchPreScoreExtension(t *testing.T) {
+func TestValidateBatchStart(t *testing.T) {
 	spreadByZone := v1.TopologySpreadConstraint{
 		MaxSkew:           1,
 		TopologyKey:       v1.LabelTopologyZone,
@@ -251,23 +274,24 @@ func TestNewBatchPreScoreExtension(t *testing.T) {
 		LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
 	}
 	tests := []struct {
-		name          string
-		args          config.PodTopologySpreadArgs
-		objs          []runtime.Object
-		pod           *v1.Pod
-		wantExtension bool
+		name string
+		args config.PodTopologySpreadArgs
+		objs []runtime.Object
+		pod  *v1.Pod
+		// wantPreScoreSkipped: PreScore skipped the plugin, so the batch won't call AddPod.
+		wantPreScoreSkipped bool
 	}{
 		{
-			name: "system defaults, nothing selects the pod",
-			args: config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
-			pod:  webPod("p1", "ns1"),
+			name:                "system defaults, nothing selects the pod",
+			args:                config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+			pod:                 webPod("p1", "ns1"),
+			wantPreScoreSkipped: true,
 		},
 		{
-			name:          "system defaults, a Service selects the pod",
-			args:          config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
-			objs:          []runtime.Object{webService("ns1")},
-			pod:           webPod("p1", "ns1"),
-			wantExtension: true,
+			name: "system defaults, a Service selects the pod",
+			args: config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+			objs: []runtime.Object{webService("ns1")},
+			pod:  webPod("p1", "ns1"),
 		},
 		{
 			name: "explicit ScheduleAnyway constraint",
@@ -277,13 +301,13 @@ func TestNewBatchPreScoreExtension(t *testing.T) {
 				p.Spec.TopologySpreadConstraints = []v1.TopologySpreadConstraint{spreadByZone}
 				return p
 			}(),
-			wantExtension: true,
 		},
 		{
-			name: "no default constraints configured",
-			args: config.PodTopologySpreadArgs{DefaultingType: config.ListDefaulting},
-			objs: []runtime.Object{webService("ns1")},
-			pod:  webPod("p1", "ns1"),
+			name:                "no default constraints configured",
+			args:                config.PodTopologySpreadArgs{DefaultingType: config.ListDefaulting},
+			objs:                []runtime.Object{webService("ns1")},
+			pod:                 webPod("p1", "ns1"),
+			wantPreScoreSkipped: true,
 		},
 	}
 	for _, tt := range tests {
@@ -295,12 +319,12 @@ func TestNewBatchPreScoreExtension(t *testing.T) {
 			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &tt.args, cache.NewSnapshot(existing, batchTestNodes()), tt.objs)
 			p := pl.(*PodTopologySpread)
 
-			ext, ok := newExtension(ctx, t, p, scoreFirstPod(ctx, t, p, tt.pod), tt.pod)
-			if !ok {
-				t.Fatal("NewBatchPreScoreExtension refused the pod")
+			state := scoreFirstPod(ctx, t, p, tt.pod)
+			if !validateBatchStart(ctx, t, p, state, tt.pod) {
+				t.Fatal("ValidateBatchStart refused the pod")
 			}
-			if got := ext != nil; got != tt.wantExtension {
-				t.Errorf("extension: got %v, want %v", got, tt.wantExtension)
+			if got := state.GetSkipScorePlugins().Has(Name); got != tt.wantPreScoreSkipped {
+				t.Errorf("PreScore skipped: got %v, want %v", got, tt.wantPreScoreSkipped)
 			}
 		})
 	}
@@ -319,7 +343,9 @@ func zoneCounts(s *preScoreState) map[string]int64 {
 	return out
 }
 
-func TestSpreadPreScoreExtensionAddPod(t *testing.T) {
+// TestSpreadPreScoreExtensionsAddPod counts placements in a clone of the first pod's CycleState,
+// as the batch does, and checks that the first pod's state is unchanged.
+func TestSpreadPreScoreExtensionsAddPod(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -330,43 +356,133 @@ func TestSpreadPreScoreExtensionAddPod(t *testing.T) {
 
 	first := webPod("p1", "ns1")
 	state := scoreFirstPod(ctx, t, p, first)
-	ext, ok := newExtension(ctx, t, p, state, first)
-	if !ok {
-		t.Fatal("NewBatchPreScoreExtension refused the pod")
+	if !validateBatchStart(ctx, t, p, state, first) {
+		t.Fatal("ValidateBatchStart refused the pod")
 	}
-	e := ext.(*spreadPreScoreExtension)
-	original, err := getPreScoreState(state)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodeA, _ := p.sharedLister.NodeInfos().Get("node-a")
-	nodeB, _ := p.sharedLister.NodeInfos().Get("node-b")
+	batchState := state.Clone()
 
-	e.AddPod(ctx, first, nodeA)
-	e.AddPod(ctx, webPod("p2", "ns1"), nodeB)
-	// Not counted: another namespace, or labels the selector doesn't match.
-	e.AddPod(ctx, webPod("p3", "ns2"), nodeB)
-	e.AddPod(ctx, st.MakePod().Name("p4").Namespace("ns1").Label("app", "other").Obj(), nodeB)
+	if !addPod(ctx, t, p, batchState, first, "node-a") {
+		t.Error("a zone constraint applies, so AddPod must ask to rescore the other nodes")
+	}
+	addPod(ctx, t, p, batchState, webPod("p2", "ns1"), "node-b")
+	// Not counted: labels the selector doesn't match.
+	addPod(ctx, t, p, batchState, st.MakePod().Name("p4").Namespace("ns1").Label("app", "other").Obj(), "node-b")
 
 	want := map[string]int64{"zone1": 2, "zone2": 1}
-	if got := zoneCounts(e.state); !mapsEqual(got, want) {
+	if got := zoneCounts(mustPreScoreState(t, batchState)); !mapsEqual(got, want) {
 		t.Errorf("updated counts: got %v, want %v", got, want)
 	}
-	if got, want := zoneCounts(original), map[string]int64{"zone1": 1, "zone2": 0}; !mapsEqual(got, want) {
+	if got, want := zoneCounts(mustPreScoreState(t, state)), map[string]int64{"zone1": 1, "zone2": 0}; !mapsEqual(got, want) {
 		t.Errorf("the first pod's PreScore state changed: got %v, want %v", got, want)
 	}
 
 	// Score reads the updated counts: zone1 now has more matching pods, so node-a scores higher
 	// (worse) than node-b.
-	scoreState := framework.NewCycleState()
-	e.WritePreScoreState(scoreState)
-	a, sa := p.Score(ctx, scoreState, first, nodeA)
-	b, sb := p.Score(ctx, scoreState, first, nodeB)
+	nodeA, _ := p.sharedLister.NodeInfos().Get("node-a")
+	nodeB, _ := p.sharedLister.NodeInfos().Get("node-b")
+	a, sa := p.Score(ctx, batchState, first, nodeA)
+	b, sb := p.Score(ctx, batchState, first, nodeB)
 	if !sa.IsSuccess() || !sb.IsSuccess() {
 		t.Fatalf("Score: %v, %v", sa, sb)
 	}
 	if a <= b {
 		t.Errorf("raw scores: node-a %d, node-b %d; want node-a > node-b", a, b)
+	}
+
+	if _, status := p.PreScoreExtensions().AddPod(ctx, framework.NewCycleState(), first, nodeA); status.IsSuccess() {
+		t.Error("AddPod without PreScore state must fail, so the batch is dropped")
+	}
+}
+
+// TestSpreadPreScoreExtensionsRescoreOtherNodes checks that only placements under constraints
+// whose domains span several nodes ask the batch to rescore the other cached nodes.
+func TestSpreadPreScoreExtensionsRescoreOtherNodes(t *testing.T) {
+	constraint := func(key string) v1.TopologySpreadConstraint {
+		return v1.TopologySpreadConstraint{
+			MaxSkew:           1,
+			TopologyKey:       key,
+			WhenUnsatisfiable: v1.ScheduleAnyway,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		}
+	}
+	tests := []struct {
+		name        string
+		constraints []v1.TopologySpreadConstraint
+		want        bool
+	}{
+		{
+			name:        "zone constraint",
+			constraints: []v1.TopologySpreadConstraint{constraint(v1.LabelTopologyZone)},
+			want:        true,
+		},
+		{
+			name:        "hostname-only constraint",
+			constraints: []v1.TopologySpreadConstraint{constraint(v1.LabelHostname)},
+		},
+		{
+			name:        "hostname and zone constraints",
+			constraints: []v1.TopologySpreadConstraint{constraint(v1.LabelHostname), constraint(v1.LabelTopologyZone)},
+			want:        true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			args := config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting}
+			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(nil, batchTestNodes()), nil)
+			p := pl.(*PodTopologySpread)
+			newPod := func(name string) *v1.Pod {
+				pod := webPod(name, "ns1")
+				pod.Spec.TopologySpreadConstraints = tt.constraints
+				return pod
+			}
+			first := newPod("p1")
+			batchState := scoreFirstPod(ctx, t, p, first).Clone()
+			if got := addPod(ctx, t, p, batchState, first, "node-a"); got != tt.want {
+				t.Errorf("rescoreOtherNodes: got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestPreScoreStateCloneIsolation checks that a clone shares no mutable state with the original.
+func TestPreScoreStateCloneIsolation(t *testing.T) {
+	one := int64(1)
+	orig := &preScoreState{
+		IgnoredNodes:             sets.New("node-x"),
+		TopologyValueToPodCounts: []map[string]*int64{{"zone1": &one}},
+	}
+	clone := orig.Clone().(*preScoreState)
+	*clone.TopologyValueToPodCounts[0]["zone1"] = 5
+	clone.TopologyValueToPodCounts[0]["zone2"] = new(int64)
+	clone.IgnoredNodes.Insert("node-y")
+
+	if diff := cmp.Diff([]map[string]int64{{"zone1": 1}}, podCounts(orig)); diff != "" {
+		t.Errorf("original counts changed (-want,+got):\n%s", diff)
+	}
+	if !orig.IgnoredNodes.Equal(sets.New("node-x")) {
+		t.Errorf("original ignored nodes changed: %v", orig.IgnoredNodes)
+	}
+}
+
+// TestScoreNodeInUncountedDomain checks that a cached node relabeled into a topology domain the
+// batch's PreScore state never counted fails Score, which drops the batch, instead of panicking.
+func TestScoreNodeInUncountedDomain(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	args := config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting}
+	pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(nil, batchTestNodes()), []runtime.Object{webService("ns1")})
+	p := pl.(*PodTopologySpread)
+	first := webPod("p1", "ns1")
+	batchState := scoreFirstPod(ctx, t, p, first).Clone()
+
+	relabeled := framework.NewNodeInfo()
+	relabeled.SetNode(st.MakeNode().Name("node-b").Label(v1.LabelHostname, "node-b").Label(v1.LabelTopologyZone, "zone3").Obj())
+	if _, status := p.Score(ctx, batchState, webPod("p2", "ns1"), relabeled); status.Code() != fwk.Error {
+		t.Errorf("Score on a node in an uncounted domain: got %v, want an error", status)
 	}
 }
 
@@ -426,11 +542,11 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 
 			first := tt.newPod("p0")
 			before := setup(existing)
-			ext, ok := newExtension(ctx, t, before, scoreFirstPod(ctx, t, before, first), first)
-			if !ok {
-				t.Fatal("NewBatchPreScoreExtension refused the pod")
+			firstState := scoreFirstPod(ctx, t, before, first)
+			if !validateBatchStart(ctx, t, before, firstState, first) {
+				t.Fatal("ValidateBatchStart refused the pod")
 			}
-			e := ext.(*spreadPreScoreExtension)
+			batchState := firstState.Clone()
 
 			placements := []struct {
 				pod  *v1.Pod
@@ -443,20 +559,17 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 				// Not matched by the selector: placed, but never counted.
 				{st.MakePod().Name("other").Namespace("ns1").Label("app", "other").Obj(), "node-c"},
 			}
-			initialCounts := podCounts(e.state)
+			initialCounts := podCounts(mustPreScoreState(t, batchState))
 			after := existing
 			for _, pl := range placements {
-				nodeInfo, err := before.sharedLister.NodeInfos().Get(pl.node)
-				if err != nil {
-					t.Fatal(err)
-				}
-				e.AddPod(ctx, pl.pod, nodeInfo)
+				addPod(ctx, t, before, batchState, pl.pod, pl.node)
 				placed := pl.pod.DeepCopy()
 				placed.Spec.NodeName = pl.node
 				after = append(after, placed)
 			}
 
-			if cmp.Equal(initialCounts, podCounts(e.state)) {
+			updated := mustPreScoreState(t, batchState)
+			if cmp.Equal(initialCounts, podCounts(updated)) {
 				t.Fatal("placements didn't change the counts; the comparison below would be vacuous")
 			}
 
@@ -467,15 +580,12 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if diff := cmp.Diff(podCounts(want), podCounts(e.state)); diff != "" {
+			if diff := cmp.Diff(podCounts(want), podCounts(updated)); diff != "" {
 				t.Errorf("counts (-fresh PreScore, +AddPod):\n%s", diff)
 			}
-			if !want.IgnoredNodes.Equal(e.state.IgnoredNodes) {
-				t.Errorf("ignored nodes: fresh PreScore %v, AddPod %v", want.IgnoredNodes, e.state.IgnoredNodes)
+			if !want.IgnoredNodes.Equal(updated.IgnoredNodes) {
+				t.Errorf("ignored nodes: fresh PreScore %v, AddPod %v", want.IgnoredNodes, updated.IgnoredNodes)
 			}
-
-			updatedState := framework.NewCycleState()
-			e.WritePreScoreState(updatedState)
 			nodeInfos, err := fresh.sharedLister.NodeInfos().List()
 			if err != nil {
 				t.Fatal(err)
@@ -494,7 +604,7 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 				}
 				return list
 			}
-			if diff := cmp.Diff(scores(freshState), scores(updatedState)); diff != "" {
+			if diff := cmp.Diff(scores(freshState), scores(batchState)); diff != "" {
 				t.Errorf("normalized scores (-fresh PreScore, +AddPod):\n%s", diff)
 			}
 		})
@@ -555,47 +665,45 @@ func TestSignPodWithClusterStateSeesServiceChanges(t *testing.T) {
 			if got := fullSignature(ctx, t, p, webPod("p3", "ns1")); bytes.Equal(got, before) == tt.wantRefused {
 				t.Errorf("signature changed by the Services change: got %v, want %v", !bytes.Equal(got, before), tt.wantRefused)
 			}
-			if _, ok := newExtension(ctx, t, p, state, first); ok == tt.wantRefused {
+			if ok := validateBatchStart(ctx, t, p, state, first); ok == tt.wantRefused {
 				t.Errorf("batch start refused: got %v, want %v", !ok, tt.wantRefused)
 			}
 		})
 	}
 }
 
-// TestNewBatchPreScoreExtensionUsesSignedSelector checks that the extension is validated against
-// the default selector signed into the batch's cluster-state signature, not against the listers
-// read again, which may have changed since signing.
-func TestNewBatchPreScoreExtensionUsesSignedSelector(t *testing.T) {
+// TestValidateBatchStartUsesSignedSelector checks that the batch start is validated against the
+// default selector signed into the batch's cluster-state signature, not against the listers read
+// again, which may have changed since signing.
+func TestValidateBatchStartUsesSignedSelector(t *testing.T) {
 	tests := []struct {
 		name string
 		// The Services when the first pod is scored, when its cluster state is signed, and when
-		// the extension is built.
-		atPreScore, atSign, atExtension []*v1.Service
-		wantRefused                     bool
-		wantExtension                   bool
+		// the batch start is validated.
+		atPreScore, atSign, atValidate []*v1.Service
+		wantRefused                    bool
 	}{
 		{
 			// The signed selector has no counts; a fresh read would see the empty selector again.
-			name:        "PreScore skipped, a Service appears for signing and disappears before the extension",
+			name:        "PreScore skipped, a Service appears for signing and disappears before validation",
 			atSign:      []*v1.Service{webService("ns1")},
 			wantRefused: true,
 		},
 		{
 			// The counts are for the selector a fresh read would see, not for the signed one.
-			name:        "the Service is gone for signing and reappears before the extension",
+			name:        "the Service is gone for signing and reappears before validation",
 			atPreScore:  []*v1.Service{webService("ns1")},
-			atExtension: []*v1.Service{webService("ns1")},
+			atValidate:  []*v1.Service{webService("ns1")},
 			wantRefused: true,
 		},
 		{
-			name:          "the Service disappears after signing",
-			atPreScore:    []*v1.Service{webService("ns1")},
-			atSign:        []*v1.Service{webService("ns1")},
-			wantExtension: true,
+			name:       "the Service disappears after signing",
+			atPreScore: []*v1.Service{webService("ns1")},
+			atSign:     []*v1.Service{webService("ns1")},
 		},
 		{
-			name:        "PreScore skipped, a Service appears after signing",
-			atExtension: []*v1.Service{webService("ns1")},
+			name:       "PreScore skipped, a Service appears after signing",
+			atValidate: []*v1.Service{webService("ns1")},
 		},
 	}
 	for _, tt := range tests {
@@ -616,20 +724,16 @@ func TestNewBatchPreScoreExtensionUsesSignedSelector(t *testing.T) {
 			if sig == nil {
 				t.Fatal("the first pod's cluster state wasn't signed")
 			}
-			setServices(t, p, tt.atExtension...)
+			setServices(t, p, tt.atValidate...)
 
-			ext, ok := p.NewBatchPreScoreExtension(ctx, state, first, signed)
-			if ok == tt.wantRefused {
-				t.Fatalf("batch start refused: got %v, want %v", !ok, tt.wantRefused)
-			}
-			if got := ext != nil; got != tt.wantExtension {
-				t.Errorf("extension: got %v, want %v", got, tt.wantExtension)
+			if ok := p.ValidateBatchStart(ctx, state, first, signed).IsSuccess(); ok == tt.wantRefused {
+				t.Errorf("batch start refused: got %v, want %v", !ok, tt.wantRefused)
 			}
 		})
 	}
 }
 
-func TestNewBatchPreScoreExtensionWithoutSignedSelector(t *testing.T) {
+func TestValidateBatchStartWithoutSignedSelector(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -637,7 +741,7 @@ func TestNewBatchPreScoreExtensionWithoutSignedSelector(t *testing.T) {
 	pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(nil, batchTestNodes()), []runtime.Object{webService("ns1")})
 	p := pl.(*PodTopologySpread)
 	first := webPod("p1", "ns1")
-	if _, ok := p.NewBatchPreScoreExtension(ctx, scoreFirstPod(ctx, t, p, first), first, framework.ClusterStateFragments{}); ok {
+	if p.ValidateBatchStart(ctx, scoreFirstPod(ctx, t, p, first), first, framework.ClusterStateFragments{}).IsSuccess() {
 		t.Error("batch started without a signed default selector")
 	}
 }

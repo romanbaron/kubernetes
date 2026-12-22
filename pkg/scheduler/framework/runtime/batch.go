@@ -44,10 +44,11 @@ type batchHandle interface {
 	RunRankNodesPlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]framework.NodeWithRank, *fwk.Status)
 	RunPreScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) *fwk.Status
 	RunPreScorePluginsExcept(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo, except sets.Set[string]) *fwk.Status
-	RunRawScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
-	NormalizeScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores) *fwk.Status
+	runRawScorePluginsWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
+	normalizeScoresWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, scores []fwk.NodePluginScores) *fwk.Status
 	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments)
-	NewBatchPreScoreExtensions(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) ([]framework.NamedPreScoreExtension, bool)
+	ValidateBatchStart(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) bool
+	PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider
 	RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status
 	NormalizePluginScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, scores []fwk.NodePluginScores) *fwk.Status
 }
@@ -82,8 +83,26 @@ type batchState struct {
 	// cleared when StoreScheduleResults commits the result. If a pod fails after
 	// popping a hint without calling StoreScheduleResults, the next GetNodeHint
 	// flushes the batch instead of skipping the popped candidate.
-	hintPending        bool
-	preScoreExtensions []framework.NamedPreScoreExtension
+	hintPending bool
+	// cycleState is a clone of the first pod's CycleState after its PreScore and Score. Only the
+	// plugins in extensions read it, and their AddPod keeps their PreScore state in it up to date
+	// with the batch's placements. It is nil if there are no extensions.
+	cycleState fwk.CycleState
+	// extensions are the PreScoreExtensions of the plugins that PreScore didn't skip for the first
+	// pod.
+	extensions []namedPreScoreExtensions
+	// skippedExtensions are the plugins with PreScoreExtensions that PreScore skipped for the
+	// first pod. They stay skipped for Score for the whole batch, and their PreScore doesn't run
+	// again.
+	skippedExtensions sets.Set[string]
+	// needsRescore holds the plugins in extensions for which an AddPod since the last rescoring
+	// reported that the other cached nodes' raw scores may have changed.
+	needsRescore sets.Set[string]
+}
+
+type namedPreScoreExtensions struct {
+	name string
+	ext  framework.PreScoreExtensions
 }
 
 type schedulingCycle struct {
@@ -232,27 +251,26 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, pod *v1.P
 	// We will check this against the next pod when we give the
 	// next hint.
 	if signature != nil && otherNodes != nil && otherNodes.Len() > 0 {
-		// The extensions are checked against the fragments just signed, not a second read of the
-		// cluster, so the batch's PreScore state matches the signature it is stored under.
+		// The batch start is validated against the fragments just signed, not a second read of
+		// the cluster, so the batch's PreScore state matches the signature it is stored under.
 		clusterSignature, signed := b.handle.SignPodWithClusterState(ctx, pod)
-		var extensions []framework.NamedPreScoreExtension
-		ok := clusterSignature != nil
-		if ok {
-			extensions, ok = b.handle.NewBatchPreScoreExtensions(ctx, state, pod, signed)
-		}
-		if !ok {
+		if clusterSignature == nil || !b.handle.ValidateBatchStart(ctx, state, pod, signed) {
 			metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultBatchRefused).Inc()
 			b.state = nil
 			return
 		}
 		b.state = &batchState{
-			signature:          signature,
-			clusterSignature:   clusterSignature,
-			sortedNodes:        otherNodes,
-			creationTime:       time.Now(),
-			preScoreExtensions: extensions,
+			signature:        signature,
+			clusterSignature: clusterSignature,
+			sortedNodes:      otherNodes,
+			creationTime:     time.Now(),
 		}
-		// The batch-creation PreScore state doesn't include this pod; count its placement.
+		if !b.initPreScoreExtensions(state) {
+			metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultBatchRefused).Inc()
+			b.state = nil
+			return
+		}
+		// The first pod's PreScore state doesn't include the first pod; count its placement.
 		if !b.addPod(ctx, pod, chosenNode, cycleCount) {
 			return
 		}
@@ -356,7 +374,7 @@ func (b *OpportunisticBatch) refreshHintCandidates(ctx context.Context, pod *v1.
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNodeMissing, err)
 		return false
 	}
-	// PreScore extensions counted the previous pod at store time. If it never landed or was
+	// PreScoreExtensions counted the previous pod at store time. If it never landed or was
 	// reverted, the counts are wrong, so don't trust the batch. Only the previous pod is
 	// checked: an earlier batch pod that later fails to bind stays counted until the batch
 	// ends, which, like other cluster changes during a batch, only skews scores, and the
@@ -368,7 +386,7 @@ func (b *OpportunisticBatch) refreshHintCandidates(ctx context.Context, pod *v1.
 
 	status := b.handle.RunFilterPlugins(ctx, state, pod, lastChosenNode)
 	if status.IsSuccess() {
-		// The last chosen node is still feasible — rescore it so it can compete
+		// The last chosen node is still feasible: rescore it so it can compete
 		// against the cached candidates for the next hint.
 		return b.rescoreHintedNode(ctx, pod, state, cycleCount, lastChosenNode)
 	}
@@ -376,7 +394,7 @@ func (b *OpportunisticBatch) refreshHintCandidates(ctx context.Context, pod *v1.
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushFilterError, status.AsError())
 		return false
 	}
-	return b.rescoreCachedNodes(ctx, pod, state, cycleCount)
+	return b.rescoreCachedNodes(ctx, pod, cycleCount)
 }
 
 func nodeHasPod(nodeInfo fwk.NodeInfo, uid types.UID) bool {
@@ -388,34 +406,78 @@ func nodeHasPod(nodeInfo fwk.NodeInfo, uid types.UID) bool {
 	return false
 }
 
-// hasPreScoreExtensions reports whether the current batch rescores other cached nodes.
-func (b *OpportunisticBatch) hasPreScoreExtensions() bool {
-	return b.state != nil && len(b.state.preScoreExtensions) > 0
-}
-
-// addPod adds the placement to the PreScore extensions' state. If the node can't be found, the
-// counts can't be kept right, so the batch is dropped and false is returned.
-func (b *OpportunisticBatch) addPod(ctx context.Context, pod *v1.Pod, nodeName string, cycleCount int64) bool {
-	if pod == nil || !b.hasPreScoreExtensions() {
+// initPreScoreExtensions sets up the batch's PreScoreExtensions from the first pod's state, which
+// StoreScheduleResults gets right after the pod's PreScore and Score. It returns false if there
+// are PreScoreExtensions but no state to seed them from.
+func (b *OpportunisticBatch) initPreScoreExtensions(state fwk.CycleState) bool {
+	plugins := b.handle.PreScoreExtensionPlugins()
+	if len(plugins) == 0 {
 		return true
 	}
-	nodeInfo, err := b.handle.SnapshotSharedLister().NodeInfos().Get(nodeName)
-	if err != nil || nodeInfo == nil {
-		b.logUnusableState(klog.FromContext(ctx), cycleCount, metrics.BatchFlushNodeMissing, err)
-		b.state = nil
+	if state == nil {
 		return false
 	}
-	for _, e := range b.state.preScoreExtensions {
-		e.Extension.AddPod(ctx, pod, nodeInfo)
+	skipped := state.GetSkipScorePlugins()
+	for _, pl := range plugins {
+		ext := pl.PreScoreExtensions()
+		if ext == nil {
+			continue
+		}
+		if skipped.Has(pl.Name()) {
+			if b.state.skippedExtensions == nil {
+				b.state.skippedExtensions = sets.New[string]()
+			}
+			b.state.skippedExtensions.Insert(pl.Name())
+			continue
+		}
+		b.state.extensions = append(b.state.extensions, namedPreScoreExtensions{name: pl.Name(), ext: ext})
+	}
+	if len(b.state.extensions) > 0 {
+		b.state.cycleState = state.Clone()
+		b.state.needsRescore = sets.New[string]()
 	}
 	return true
 }
 
-// rescoreCachedNodes re-runs Score of the PreScore extensions' plugins on every cached node,
-// using their updated PreScore state, and re-normalizes only their column. Other plugins' cached
-// scores are kept, as this branch already does without PreScore extensions.
-func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, state fwk.CycleState, cycleCount int64) bool {
-	if !b.hasPreScoreExtensions() {
+// hasPreScoreExtensions reports whether the current batch updates PreScore state per placement.
+func (b *OpportunisticBatch) hasPreScoreExtensions() bool {
+	return b.state != nil && len(b.state.extensions) > 0
+}
+
+// addPod counts the placement in the batch's PreScore state. If the node can't be found or a
+// plugin can't count the pod, the state can't be kept right, so the batch is dropped and false is
+// returned.
+func (b *OpportunisticBatch) addPod(ctx context.Context, pod *v1.Pod, nodeName string, cycleCount int64) bool {
+	if pod == nil || !b.hasPreScoreExtensions() {
+		return true
+	}
+	logger := klog.FromContext(ctx)
+	nodeInfo, err := b.handle.SnapshotSharedLister().NodeInfos().Get(nodeName)
+	if err != nil || nodeInfo == nil {
+		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNodeMissing, err)
+		b.state = nil
+		return false
+	}
+	for _, e := range b.state.extensions {
+		rescoreOtherNodes, status := e.ext.AddPod(ctx, b.state.cycleState, pod, nodeInfo)
+		if !status.IsSuccess() {
+			b.logUnusableState(logger, cycleCount, metrics.BatchFlushAddPodError, fmt.Errorf("plugin %q AddPod returned %v", e.name, status))
+			b.state = nil
+			return false
+		}
+		if rescoreOtherNodes {
+			b.state.needsRescore.Insert(e.name)
+		}
+	}
+	return true
+}
+
+// rescoreCachedNodes re-runs Score on every cached node for the PreScoreExtensions plugins whose
+// placements changed the other nodes' raw scores, using the batch's CycleState, and re-normalizes
+// only their column. The placed node isn't in the cached list, so the other plugins' cached scores
+// are kept, as they are without PreScoreExtensions.
+func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, cycleCount int64) bool {
+	if !b.hasPreScoreExtensions() || b.state.needsRescore.Len() == 0 {
 		return true
 	}
 	logger := klog.FromContext(ctx)
@@ -425,20 +487,20 @@ func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNodeMissing)
 		return false
 	}
-	rescoreState := state.Clone()
-	for _, e := range b.state.preScoreExtensions {
-		e.Extension.WritePreScoreState(rescoreState)
-		if status := b.handle.RescorePluginRawScores(ctx, rescoreState, pod, e.Plugin, nodeInfos, scores); !status.IsSuccess() {
+	for _, e := range b.state.extensions {
+		if !b.state.needsRescore.Has(e.name) {
+			continue
+		}
+		if status := b.handle.RescorePluginRawScores(ctx, b.state.cycleState, pod, e.name, nodeInfos, scores); !status.IsSuccess() {
 			b.logUnusableState(logger, cycleCount, metrics.BatchFlushRescoreError, status.AsError())
 			return false
 		}
-		// PreScore didn't run for this pod, so only this plugin's state is available; the other
-		// plugins keep their cached normalized scores.
-		if status := b.handle.NormalizePluginScores(ctx, rescoreState, pod, e.Plugin, scores); !status.IsSuccess() {
+		if status := b.handle.NormalizePluginScores(ctx, b.state.cycleState, pod, e.name, scores); !status.IsSuccess() {
 			b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
 			return false
 		}
 	}
+	b.state.needsRescore.Clear()
 	b.state.sortedNodes = framework.NewSortedRankedNodes(scores, ranks)
 	return true
 }
@@ -446,6 +508,10 @@ func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod
 // rescoreHintedNode re-runs Score() for the last chosen node. It adds the node back into the candidate
 // list with fresh scores, ranks and re-normalizes across all candidates, then rebuilds the sorted list.
 // A node that now ranks behind every cached candidate is left out and the sorted list stays as it is.
+//
+// The PreScoreExtensions plugins score with the batch's CycleState, which holds their up-to-date
+// PreScore state. Every other plugin runs PreScore again into a clone of the pod's own CycleState
+// and scores with that; it never reads or writes the batch's CycleState.
 func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod, state fwk.CycleState, cycleCount int64,
 	lastChosenNodeInfo fwk.NodeInfo) bool {
 	logger := klog.FromContext(ctx)
@@ -486,25 +552,30 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 				// intermediate ranks. Leaving sortedNodes intact preserves the cached prefix
 				// and falls back to a full search once it drains. The cached nodes' PreScore
 				// extension scores still need the previous pod counted.
-				return b.rescoreCachedNodes(ctx, pod, state, cycleCount)
+				return b.rescoreCachedNodes(ctx, pod, cycleCount)
 			}
 		}
 	}
 
-	// PreScore extensions already hold up-to-date PreScore state; skip their PreScore.
-	extensions := b.state.preScoreExtensions
-	skip := sets.New[string]()
-	for _, e := range extensions {
-		e.Extension.WritePreScoreState(rescoreState)
-		skip.Insert(e.Plugin)
+	except := b.state.skippedExtensions.Clone()
+	states := scoreStates{def: rescoreState}
+	if b.hasPreScoreExtensions() {
+		states.byPlugin = make(map[string]fwk.CycleState, len(b.state.extensions))
+		for _, e := range b.state.extensions {
+			except.Insert(e.name)
+			states.byPlugin[e.name] = b.state.cycleState
+		}
 	}
-	status := b.handle.RunPreScorePluginsExcept(ctx, rescoreState, pod, nodeInfos, skip)
+	status := b.handle.RunPreScorePluginsExcept(ctx, rescoreState, pod, nodeInfos, except)
 	if !status.IsSuccess() {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushPreScoreError, status.AsError())
 		return false
 	}
+	if b.state.skippedExtensions.Len() > 0 {
+		rescoreState.SetSkipScorePlugins(rescoreState.GetSkipScorePlugins().Union(b.state.skippedExtensions))
+	}
 
-	freshScores, status := b.handle.RunRawScorePlugins(ctx, rescoreState, pod, lastChosenNodeInfo)
+	freshScores, status := b.handle.runRawScorePluginsWithStates(ctx, states, pod, lastChosenNodeInfo)
 	if !status.IsSuccess() {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushRescoreError, status.AsError())
 		return false
@@ -519,20 +590,26 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 		},
 	)
 
-	// The placement also changed the PreScore extensions' scores on the cached nodes.
-	// NormalizeScores below normalizes every plugin, so only their raw scores need rescoring here.
-	// The last node, the previously chosen one, was just scored with the extensions' state.
+	// Placements may also have changed the raw scores of some PreScoreExtensions plugins on the
+	// cached nodes. The others changed only on the placed node, which was just scored.
 	cached := len(nodeInfos) - 1
-	for _, e := range extensions {
-		if status := b.handle.RescorePluginRawScores(ctx, rescoreState, pod, e.Plugin, nodeInfos[:cached], filteredScores[:cached]); !status.IsSuccess() {
+	for _, e := range b.state.extensions {
+		if !b.state.needsRescore.Has(e.name) {
+			continue
+		}
+		if status := b.handle.RescorePluginRawScores(ctx, b.state.cycleState, pod, e.name, nodeInfos[:cached], filteredScores[:cached]); !status.IsSuccess() {
 			b.logUnusableState(logger, cycleCount, metrics.BatchFlushRescoreError, status.AsError())
 			return false
 		}
 	}
 
-	if status := b.handle.NormalizeScores(ctx, rescoreState, pod, filteredScores); !status.IsSuccess() {
+	if status := b.handle.normalizeScoresWithStates(ctx, states, pod, filteredScores); !status.IsSuccess() {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
 		return false
+	}
+
+	if b.hasPreScoreExtensions() {
+		b.state.needsRescore.Clear()
 	}
 
 	// Re-randomize all candidates, not just the rescored node: keeping old

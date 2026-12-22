@@ -47,10 +47,24 @@ type preScoreState struct {
 	TopologyNormalizingWeight []float64
 }
 
-// Clone implements the mandatory Clone interface. We don't really copy the data since
-// there is no need for that.
+// Clone copies the counts and the ignored nodes, so that a batch updating the counts in a cloned
+// CycleState never changes the state it was cloned from. Constraints and weights are never
+// mutated after PreScore and are shared.
 func (s *preScoreState) Clone() fwk.StateData {
-	return s
+	c := &preScoreState{
+		Constraints:               s.Constraints,
+		IgnoredNodes:              s.IgnoredNodes.Clone(),
+		TopologyValueToPodCounts:  make([]map[string]*int64, len(s.TopologyValueToPodCounts)),
+		TopologyNormalizingWeight: s.TopologyNormalizingWeight,
+	}
+	for i, m := range s.TopologyValueToPodCounts {
+		c.TopologyValueToPodCounts[i] = make(map[string]*int64, len(m))
+		for k, v := range m {
+			n := *v
+			c.TopologyValueToPodCounts[i][k] = &n
+		}
+	}
+	return c
 }
 
 // initPreScoreState iterates "filteredNodes" to filter out the nodes which
@@ -217,7 +231,14 @@ func (pl *PodTopologySpread) Score(ctx context.Context, cycleState fwk.CycleStat
 			if c.TopologyKey == v1.LabelHostname {
 				cnt = int64(countPodsMatchSelector(nodeInfo.GetPods(), c.Selector, pod.Namespace))
 			} else {
-				cnt = *s.TopologyValueToPodCounts[i][tpVal]
+				// PreScore counts every domain of the nodes it was given. A batch rescores cached
+				// nodes with the PreScore state of its first pod, and a node relabeled since then
+				// can be in a domain without a count.
+				domainCount := s.TopologyValueToPodCounts[i][tpVal]
+				if domainCount == nil {
+					return 0, fwk.AsStatus(fmt.Errorf("node %q is in topology domain %s=%s, which PreScore didn't count", node.Name, c.TopologyKey, tpVal))
+				}
+				cnt = *domainCount
 			}
 			score += scoreForCount(cnt, c.MaxSkew, s.TopologyNormalizingWeight[i])
 		}
