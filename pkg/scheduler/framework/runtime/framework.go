@@ -1021,9 +1021,6 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 				if cp, ok := pl.(fwk.ClusterStateSignPlugin); ok {
 					f.clusterStateSignPlugins = append(f.clusterStateSignPlugins, cp)
 				}
-				if v, ok := pl.(framework.BatchStartValidator); ok {
-					f.batchStartValidators = append(f.batchStartValidators, v)
-				}
 			} else {
 				unsupportedPlugins.Insert(pl.Name())
 				f.enableSignatures = false
@@ -1036,15 +1033,23 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 			"profile", f.profileName, "plugins", unsupportedPlugins.UnsortedList())
 	}
 
-	// A plugin that only filters has no PreScore state for the batch to update, and one without
-	// Score has nothing to rescore.
+	// A plugin that only filters has no PreScore state for the batch to update or validate, and
+	// one without Score has nothing to rescore.
 	scoring := sets.New[string]()
 	for _, pl := range f.scorePlugins {
 		scoring.Insert(pl.Name())
 	}
 	for _, pl := range f.preScorePlugins {
-		if p, ok := pl.(framework.PreScoreExtensionsProvider); ok && scoring.Has(pl.Name()) {
+		if !scoring.Has(pl.Name()) {
+			continue
+		}
+		if p, ok := pl.(framework.PreScoreExtensionsProvider); ok {
 			f.preScoreExtensionPlugins = append(f.preScoreExtensionPlugins, p)
+		}
+		// The validators check the PreScore state of the batch's first pod, which a plugin that
+		// isn't scoring never writes.
+		if v, ok := pl.(framework.BatchStartValidator); ok {
+			f.batchStartValidators = append(f.batchStartValidators, v)
 		}
 	}
 }
@@ -1751,7 +1756,7 @@ func (f *frameworkImpl) runRawScorePlugins(ctx context.Context, states scoreStat
 		}
 		score, status := f.runScorePlugin(plCtx, pl, states.of(pl.Name()), pod, nodeInfo)
 		if !status.IsSuccess() {
-			return nil, fwk.AsStatus(fmt.Errorf("plugin %q failed with: %w", pl.Name(), status.AsError()))
+			return nil, fwk.AsStatus(fmt.Errorf("plugin %q failed with: %w", pl.Name(), statusError(status)))
 		}
 		scores = append(scores, fwk.PluginScore{Name: pl.Name(), Score: score})
 	}
@@ -1816,12 +1821,17 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, states scoreStates,
 		}
 		status := f.runScoreExtension(ctx, pl, states.of(pl.Name()), pod, nodeScoreLists[index])
 		if !status.IsSuccess() {
-			err := fmt.Errorf("plugin %q failed with: %w", pl.Name(), status.AsError())
+			err := fmt.Errorf("plugin %q failed with: %w", pl.Name(), statusError(status))
 			errCh.SendWithCancel(err, cancel)
 			return
 		}
 	}, metrics.Score)
 	if err := errCh.Receive(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
+	}
+	// Until stops handing out work when the context is canceled, so a canceled pass may have
+	// left scores unnormalized without any plugin failing.
+	if err := ctx.Err(); err != nil {
 		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
 	}
 
@@ -1842,6 +1852,9 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, states scoreStates,
 		scores[index].TotalScore = totalScore
 	}, metrics.Score)
 	if err := errCh.Receive(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("applying score defaultWeights on Score plugins: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
 		return fwk.AsStatus(fmt.Errorf("applying score defaultWeights on Score plugins: %w", err))
 	}
 
@@ -2073,7 +2086,7 @@ func (f *frameworkImpl) RescorePluginRawScores(ctx context.Context, state fwk.Cy
 	f.Parallelizer().Until(ctx, len(nodes), func(i int) {
 		s, status := f.runScorePlugin(ctx, pl, state, pod, nodes[i])
 		if !status.IsSuccess() {
-			errCh.SendWithCancel(fmt.Errorf("plugin %q failed on node %q with: %w", pluginName, scores[i].Name, status.AsError()), cancel)
+			errCh.SendWithCancel(fmt.Errorf("plugin %q failed on node %q with: %w", pluginName, scores[i].Name, statusError(status)), cancel)
 			return
 		}
 		if !setScore(scores[i].RawScores, pluginName, s) {
@@ -2083,7 +2096,21 @@ func (f *frameworkImpl) RescorePluginRawScores(ctx context.Context, state fwk.Cy
 	if err := errCh.Receive(); err != nil {
 		return fwk.AsStatus(err)
 	}
+	// Until stops handing out work when the context is canceled, so some raw scores may not
+	// have been replaced.
+	if err := ctx.Err(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("rescoring plugin %q: %w", pluginName, err))
+	}
 	return nil
+}
+
+// statusError returns the error of a non-success status. Unlike Status.AsError, it is not nil for
+// Skip and Wait, which score plugins must not return either.
+func statusError(status *fwk.Status) error {
+	if err := status.AsError(); err != nil {
+		return err
+	}
+	return fmt.Errorf("unexpected status %s: %s", status.Code(), status.Message())
 }
 
 // NormalizePluginScores normalizes and weights one plugin's raw scores across scores, and
@@ -2104,7 +2131,7 @@ func (f *frameworkImpl) NormalizePluginScores(ctx context.Context, state fwk.Cyc
 	}
 	if pl.ScoreExtensions() != nil {
 		if status := f.runScoreExtension(ctx, pl, state, pod, nodeScores); !status.IsSuccess() {
-			return fwk.AsStatus(fmt.Errorf("running Normalize on plugin %q: %w", pluginName, status.AsError()))
+			return fwk.AsStatus(fmt.Errorf("running Normalize on plugin %q: %w", pluginName, statusError(status)))
 		}
 	}
 	weight := f.scorePluginWeight[pluginName]

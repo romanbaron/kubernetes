@@ -18,7 +18,10 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,10 +32,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/informers"
+	clientsetfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/klog/v2/ktesting"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
+	plfeature "k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/podtopologyspread"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 )
 
@@ -111,9 +118,16 @@ type extScorePlugin struct {
 	zones        map[string]string
 	hostnameOnly bool
 	// initial is the penalty PreScore starts from.
-	initial        map[string]int64
-	skipPreScore   bool
-	addPodStatus   *fwk.Status
+	initial map[string]int64
+	// minMax normalizes over the candidates, so normalized scores depend on which nodes are left.
+	minMax       bool
+	skipPreScore bool
+	addPodStatus *fwk.Status
+	// scoreStatus and normalizeStatus, if set, are returned by Score and NormalizeScore.
+	scoreStatus     *fwk.Status
+	normalizeStatus *fwk.Status
+	// onScore, if set, runs at the start of every Score call.
+	onScore        func()
 	mu             sync.Mutex
 	preScoreCalls  int
 	scoredNodes    []string
@@ -161,9 +175,15 @@ func readExtState(state fwk.CycleState) (*extState, *fwk.Status) {
 }
 
 func (pl *extScorePlugin) Score(_ context.Context, state fwk.CycleState, _ *v1.Pod, nodeInfo fwk.NodeInfo) (int64, *fwk.Status) {
+	if pl.onScore != nil {
+		pl.onScore()
+	}
 	pl.mu.Lock()
 	pl.scoredNodes = append(pl.scoredNodes, nodeInfo.Node().Name)
 	pl.mu.Unlock()
+	if pl.scoreStatus != nil {
+		return 0, pl.scoreStatus
+	}
 	s, status := readExtState(state)
 	if status != nil {
 		return 0, status
@@ -177,11 +197,28 @@ func (pl *extScorePlugin) NormalizeScore(_ context.Context, state fwk.CycleState
 	pl.mu.Lock()
 	pl.normalizeCalls++
 	pl.mu.Unlock()
+	if pl.normalizeStatus != nil {
+		return pl.normalizeStatus
+	}
 	if _, status := readExtState(state); status != nil {
 		return status
 	}
+	if !pl.minMax {
+		for i := range scores {
+			scores[i].Score = max(0, fwk.MaxNodeScore-scores[i].Score)
+		}
+		return nil
+	}
+	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
+	for _, s := range scores {
+		lo, hi = min(lo, s.Score), max(hi, s.Score)
+	}
 	for i := range scores {
-		scores[i].Score = max(0, fwk.MaxNodeScore-scores[i].Score)
+		if hi == lo {
+			scores[i].Score = fwk.MaxNodeScore
+			continue
+		}
+		scores[i].Score = fwk.MaxNodeScore * (hi - scores[i].Score) / (hi - lo)
 	}
 	return nil
 }
@@ -217,7 +254,8 @@ func (e extScoreExtensions) AddPod(_ context.Context, state fwk.CycleState, plac
 	return true, nil
 }
 
-// newExtBatchTestFramework registers ext and, if not nil, other, which has no PreScoreExtensions.
+// newExtBatchTestFramework registers ext with weight 1 and, if not nil, other, which has no
+// PreScoreExtensions, with weight 2.
 // extScorePlugin implements fwk.SignPlugin, but batchTest doesn't, so signatures are disabled;
 // the tests pass signatures to the batch directly.
 // extPoints lists the extension points ext is enabled at; nil means PreScore and Score.
@@ -251,7 +289,7 @@ func newExtBatchTestFramework(ctx context.Context, ext *extScorePlugin, other *c
 	if other != nil {
 		r["configurableScore"] = func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) { return other, nil }
 		plugins.PreScore.Enabled = append(plugins.PreScore.Enabled, config.Plugin{Name: "configurableScore"})
-		plugins.Score.Enabled = append(plugins.Score.Enabled, config.Plugin{Name: "configurableScore", Weight: 1})
+		plugins.Score.Enabled = append(plugins.Score.Enabled, config.Plugin{Name: "configurableScore", Weight: 2})
 	}
 	lister := &sharedLister{nodes: nodeInfoLister{}}
 	f, err := NewFramework(ctx, r, &config.KubeSchedulerProfile{Plugins: plugins}, WithSnapshotSharedLister(lister))
@@ -646,8 +684,8 @@ func TestBatchPreScoreExtensionsSkipped(t *testing.T) {
 	}
 }
 
-// TestBatchPreScoreExtensionsAddPodFailure checks that a non-success AddPod drops the batch, both
-// when the batch is created and when a hinted pod is placed.
+// TestBatchPreScoreExtensionsAddPodFailure checks that a non-success AddPod refuses the batch when
+// it is created, and drops it when a hinted pod is placed.
 func TestBatchPreScoreExtensionsAddPodFailure(t *testing.T) {
 	for _, code := range []fwk.Code{fwk.Skip, fwk.Error} {
 		for _, onHint := range []bool{false, true} {
@@ -691,14 +729,16 @@ func TestBatchPreScoreExtensionsAddPodFailure(t *testing.T) {
 				if batch.state != nil {
 					t.Error("the batch survived a failed AddPod")
 				}
-				wantStore := map[string]int{}
-				wantAttempts := map[string]int{}
+				// A batch that can't count its first pod is never started, so nothing is flushed.
+				wantStore := map[string]int{metrics.StoreResultBatchRefused: 1}
+				var wantAttempts, wantFlush map[string]int
 				if onHint {
-					wantStore[metrics.StoreResultStored] = 1
-					wantAttempts[metrics.BatchAttemptHintUsed] = 1
+					wantStore = map[string]int{metrics.StoreResultStored: 1}
+					wantAttempts = map[string]int{metrics.BatchAttemptHintUsed: 1}
+					wantFlush = map[string]int{metrics.BatchFlushAddPodError: 1}
 				}
 				assertStoreResults(t, f.ProfileName(), wantStore)
-				assertBatchCounters(t, f.ProfileName(), wantAttempts, map[string]int{metrics.BatchFlushAddPodError: 1}, 0)
+				assertBatchCounters(t, f.ProfileName(), wantAttempts, wantFlush, 0)
 			})
 		}
 	}
@@ -733,6 +773,286 @@ func TestRescorePluginRawScoresError(t *testing.T) {
 		t.Errorf("hint: got %q, want none", hint)
 	}
 	assertBatchCounters(t, f.ProfileName(), map[string]int{metrics.BatchAttemptNoHint: 1}, map[string]int{metrics.BatchFlushRescoreError: 1}, 0)
+}
+
+// TestPodTopologySpreadBatchRegistration checks the real PodTopologySpread plugin: it signs its
+// cluster state in every profile, so default DoNotSchedule constraints can refuse signing, but its
+// batch-start validation and PreScoreExtensions are only used when it scores.
+func TestPodTopologySpreadBatchRegistration(t *testing.T) {
+	tests := []struct {
+		name        string
+		points      []string
+		wantScoring bool
+	}{
+		{name: "Filter only", points: []string{"PreFilter", "Filter"}},
+		{name: "PreScore only", points: []string{"PreScore"}},
+		{name: "PreScore and Score", points: []string{"PreScore", "Score"}, wantScoring: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			r := Registry{
+				queueSortPlugin:        newQueueSortPlugin,
+				bindPlugin:             newBindPlugin,
+				podtopologyspread.Name: FactoryAdapter(plfeature.Features{}, podtopologyspread.New),
+			}
+			plugins := &config.Plugins{}
+			plugins.QueueSort.Enabled = []config.Plugin{{Name: queueSortPlugin}}
+			plugins.Bind.Enabled = []config.Plugin{{Name: bindPlugin}}
+			for _, point := range tt.points {
+				pl := []config.Plugin{{Name: podtopologyspread.Name}}
+				switch point {
+				case "PreFilter":
+					plugins.PreFilter.Enabled = pl
+				case "Filter":
+					plugins.Filter.Enabled = pl
+				case "PreScore":
+					plugins.PreScore.Enabled = pl
+				case "Score":
+					plugins.Score.Enabled = []config.Plugin{{Name: podtopologyspread.Name, Weight: 1}}
+				}
+			}
+			profile := &config.KubeSchedulerProfile{
+				Plugins: plugins,
+				PluginConfig: []config.PluginConfig{{
+					Name: podtopologyspread.Name,
+					Args: &config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+				}},
+			}
+			client := clientsetfake.NewClientset()
+			fw, err := NewFramework(ctx, r, profile,
+				WithSnapshotSharedLister(&sharedLister{nodes: nodeInfoLister{}}),
+				WithClientSet(client),
+				WithInformerFactory(informers.NewSharedInformerFactory(client, 0)))
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+			f := fw.(*frameworkImpl)
+			names := func(n int, name func(int) string) []string {
+				var out []string
+				for i := range n {
+					out = append(out, name(i))
+				}
+				return out
+			}
+			want := []string{podtopologyspread.Name}
+			if diff := cmp.Diff(want, names(len(f.clusterStateSignPlugins), func(i int) string { return f.clusterStateSignPlugins[i].Name() })); diff != "" {
+				t.Errorf("cluster-state sign plugins (-want,+got):\n%s", diff)
+			}
+			var wantScoring []string
+			if tt.wantScoring {
+				wantScoring = want
+			}
+			if diff := cmp.Diff(wantScoring, names(len(f.batchStartValidators), func(i int) string { return f.batchStartValidators[i].Name() })); diff != "" {
+				t.Errorf("batch-start validators (-want,+got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantScoring, names(len(f.preScoreExtensionPlugins), func(i int) string { return f.preScoreExtensionPlugins[i].Name() })); diff != "" {
+				t.Errorf("PreScoreExtensions plugins (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestBatchPathBNormalizesAgainstRemainingNodes checks that when the last chosen node is dropped
+// from the candidates and nothing asked for a rescore, a PreScoreExtensions plugin whose
+// normalization depends on the candidates is still normalized over the remaining nodes, so the
+// ranking with a second, weighted plugin matches scoring those nodes from scratch.
+func TestBatchPathBNormalizesAgainstRemainingNodes(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ext := &extScorePlugin{
+		hostnameOnly: true,
+		minMax:       true,
+		initial:      map[string]int64{"n2": 10, "n3": 30},
+	}
+	other := &configurableScorePlugin{scoreByNode: map[string]int64{"n3": 40}}
+	f, lister, err := newExtBatchTestFramework(ctx, ext, other)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	batch := newOpportunisticBatch(f, false, time.Minute)
+
+	pod1 := blockingPod("pod1")
+	nodes := []fwk.NodeInfo{testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+	lister.nodes = nodeInfoLister(nodes)
+	firstState := framework.NewCycleState()
+	if status := f.RunPreScorePlugins(ctx, firstState, pod1, nodes); !status.IsSuccess() {
+		t.Fatalf("PreScore: %v", status)
+	}
+	firstScores, status := f.RunScorePlugins(ctx, firstState, pod1, nodes)
+	if !status.IsSuccess() {
+		t.Fatalf("Score: %v", status)
+	}
+	sorted := framework.NewSortedScoredNodes(firstScores)
+	// n1: 100 + 0; n2: 66 + 0; n3: 0 + 80. Against n1, n3 ranks above n2.
+	if chosen := sorted.Pop().Name; chosen != "n1" {
+		t.Fatalf("first pod chose %q, want n1", chosen)
+	}
+	sig := fwk.PodSignature("sig")
+	batch.StoreScheduleResults(ctx, pod1, firstState, sig, "", "n1", sorted, 1)
+	if batch.state == nil || batch.state.needsRescore.Len() != 0 {
+		t.Fatalf("want a batch without a pending rescore, got %+v", batch.state)
+	}
+
+	lister.nodes = nodeInfoLister{testNodeInfo("n1", pod1), testNodeInfo("n2"), testNodeInfo("n3")}
+	ext.scoredNodes = nil
+	pod2 := blockingPod("pod2")
+	if !batch.batchStateCompatible(ctx, pod2, sig, 2) || !batch.refreshHintCandidates(ctx, pod2, 2, framework.NewCycleState()) {
+		t.Fatal("the batch was dropped")
+	}
+	if len(ext.scoredNodes) != 0 {
+		t.Errorf("extScore scored %v; a hostname-only placement must not rescore the cached nodes", ext.scoredNodes)
+	}
+	got := map[string]int64{}
+	for _, ns := range batch.state.sortedNodes.UnorderedList() {
+		got[ns.Name] = ns.TotalScore
+	}
+
+	remaining := []fwk.NodeInfo{testNodeInfo("n2"), testNodeInfo("n3")}
+	freshState := framework.NewCycleState()
+	if status := f.RunPreScorePlugins(ctx, freshState, pod2, remaining); !status.IsSuccess() {
+		t.Fatalf("PreScore: %v", status)
+	}
+	freshScores, status := f.RunScorePlugins(ctx, freshState, pod2, remaining)
+	if !status.IsSuccess() {
+		t.Fatalf("Score: %v", status)
+	}
+	want := map[string]int64{}
+	for _, ns := range freshScores {
+		want[ns.Name] = ns.TotalScore
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("total scores (-fresh scoring,+batch):\n%s", diff)
+	}
+	if hint := batch.state.sortedNodes.Pop().Name; hint != "n2" {
+		t.Errorf("hint: got %q, want n2", hint)
+	}
+}
+
+// TestRescorePluginRawScoresCanceled cancels the context while a plugin is rescored on many nodes
+// in parallel. Scores the parallelizer never got to must not be taken as rescored.
+func TestRescorePluginRawScoresCanceled(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ext := &extScorePlugin{}
+	f, _, err := newExtBatchTestFramework(ctx, ext, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ext.onScore = cancel
+	state := framework.NewCycleState()
+	state.Write(extStateKey, &extState{penalty: map[string]int64{}})
+	var nodes []fwk.NodeInfo
+	var scores []fwk.NodePluginScores
+	for i := range 256 {
+		name := fmt.Sprintf("n%d", i)
+		nodes = append(nodes, testNodeInfo(name))
+		scores = append(scores, cachedNode(name, pluginScore{extScoreName, -1, 0}))
+	}
+	status := f.RescorePluginRawScores(ctx, state, &v1.Pod{}, extScoreName, nodes, scores)
+	if status.IsSuccess() || !errors.Is(status.AsError(), context.Canceled) {
+		t.Errorf("RescorePluginRawScores with a canceled context: got %v, want context.Canceled", status)
+	}
+	if status := f.NormalizeScores(ctx, state, &v1.Pod{}, scores); status.IsSuccess() || !errors.Is(status.AsError(), context.Canceled) {
+		t.Errorf("NormalizeScores with a canceled context: got %v, want context.Canceled", status)
+	}
+}
+
+// TestBatchRescoreSkipOrError checks that a Skip or Error from a PreScoreExtensions plugin's Score
+// or NormalizeScore while rescoring drops the batch, on both rescoring paths, and that a Skip
+// keeps its code and message in the error.
+func TestBatchRescoreSkipOrError(t *testing.T) {
+	tests := []struct {
+		name string
+		// prevNodeFeasible takes Path A, rescoring the last chosen node; otherwise Path B drops
+		// it and rescores the cached nodes.
+		prevNodeFeasible bool
+		hostnameOnly     bool
+		failNormalize    bool
+		wantFlush        string
+		wantRescores     int
+	}{
+		{name: "Path A Score", prevNodeFeasible: true, wantFlush: metrics.BatchFlushRescoreError, wantRescores: 1},
+		{name: "Path A NormalizeScore", prevNodeFeasible: true, failNormalize: true, wantFlush: metrics.BatchFlushNormalizeError, wantRescores: 1},
+		{name: "Path B Score", wantFlush: metrics.BatchFlushRescoreError},
+		{name: "Path B NormalizeScore without a rescore", hostnameOnly: true, failNormalize: true, wantFlush: metrics.BatchFlushNormalizeError},
+	}
+	for _, tt := range tests {
+		for _, code := range []fwk.Code{fwk.Skip, fwk.Error} {
+			t.Run(fmt.Sprintf("%s, %v", tt.name, code), func(t *testing.T) {
+				_, ctx := ktesting.NewTestContext(t)
+				ext := &extScorePlugin{zones: map[string]string{"n1": "a", "n2": "a", "n3": "a"}, hostnameOnly: tt.hostnameOnly}
+				f, lister, err := newExtBatchTestFramework(ctx, ext, nil)
+				if err != nil {
+					t.Fatalf("Failed to create framework: %v", err)
+				}
+				batch := newOpportunisticBatch(f, false, time.Minute)
+				newPod := blockingPod
+				if tt.prevNodeFeasible {
+					newPod = nonBlockingPod
+				}
+				pod1 := newPod("pod1")
+				lister.nodes = nodeInfoLister{testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+				firstState := framework.NewCycleState()
+				if status := f.RunPreScorePlugins(ctx, firstState, pod1, lister.nodes); !status.IsSuccess() {
+					t.Fatalf("PreScore: %v", status)
+				}
+				sig := fwk.PodSignature("sig")
+				cached := framework.NewSortedScoredNodes([]fwk.NodePluginScores{
+					cachedNode("n2", pluginScore{extScoreName, 0, 100}),
+					cachedNode("n3", pluginScore{extScoreName, 0, 100}),
+				})
+				batch.StoreScheduleResults(ctx, pod1, firstState, sig, "", "n1", cached, 1)
+				if batch.state == nil {
+					t.Fatal("no batch was created")
+				}
+
+				injected := fwk.NewStatus(code, "injected")
+				if tt.failNormalize {
+					ext.normalizeStatus = injected
+				} else {
+					ext.scoreStatus = injected
+				}
+				lister.nodes = nodeInfoLister{testNodeInfo("n1", pod1), testNodeInfo("n2"), testNodeInfo("n3")}
+				resetBatchMetrics()
+				if hint := batch.GetNodeHint(ctx, newPod("pod2"), sig, framework.NewCycleState(), 2); hint != "" {
+					t.Errorf("hint: got %q, want none", hint)
+				}
+				if batch.state != nil {
+					t.Error("the batch survived the failure")
+				}
+				assertBatchCounters(t, f.ProfileName(), map[string]int{metrics.BatchAttemptNoHint: 1}, map[string]int{tt.wantFlush: 1}, tt.wantRescores)
+			})
+		}
+	}
+
+	_, ctx := ktesting.NewTestContext(t)
+	ext := &extScorePlugin{scoreStatus: fwk.NewStatus(fwk.Skip, "injected")}
+	f, _, err := newExtBatchTestFramework(ctx, ext, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	status := f.RescorePluginRawScores(ctx, framework.NewCycleState(), &v1.Pod{}, extScoreName,
+		[]fwk.NodeInfo{testNodeInfo("n1")}, []fwk.NodePluginScores{cachedNode("n1", pluginScore{extScoreName, 0, 0})})
+	if msg := status.Message(); !strings.Contains(msg, "Skip") || !strings.Contains(msg, "injected") || strings.Contains(msg, "%!") {
+		t.Errorf("Skip from Score lost its details: %q", msg)
+	}
+}
+
+func TestBatchRefusesNilPod(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	testFwk, _, err := newBatchTestFramework(ctx, nil, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	pl := &fakeClusterStatePlugin{name: "fake"}
+	batch := newOpportunisticBatch(clusterStateHandle{testFwk.(batchHandle), []*fakeClusterStatePlugin{pl}}, false, time.Minute)
+	resetBatchMetrics()
+	batch.StoreScheduleResults(ctx, nil, framework.NewCycleState(), fwk.PodSignature("sig"), "", "n1", newTestNodes([]string{"n2"}), 1)
+	if batch.state != nil {
+		t.Error("a batch was started without a pod")
+	}
+	assertStoreResults(t, testFwk.ProfileName(), map[string]int{metrics.StoreResultBatchRefused: 1})
 }
 
 func TestRunPreScorePluginsExcept(t *testing.T) {

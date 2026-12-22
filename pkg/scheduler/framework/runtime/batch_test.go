@@ -569,7 +569,7 @@ func TestBatchBasic(t *testing.T) {
 				t.Fatalf("Got unexpected hint %s", hint)
 			}
 			if tt.firstPodScheduledSuccessfully {
-				batch.StoreScheduleResults(ctx, nil, nil, []byte(tt.firstSig), hint, tt.firstChosenNode, tt.firstOtherNodes, 1)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), []byte(tt.firstSig), hint, tt.firstChosenNode, tt.firstOtherNodes, 1)
 			}
 
 			var cycleCount int64 = 2
@@ -607,7 +607,7 @@ func TestBatchBasic(t *testing.T) {
 				t.Fatalf("Got hint '%s' expected '%s' for test '%s'", hint, tt.expectedHint, tt.name)
 			}
 
-			batch.StoreScheduleResults(ctx, nil, nil, []byte(tt.secondSig), hint, tt.secondChosenNode, tt.secondOtherNodes, cycleCount)
+			batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), []byte(tt.secondSig), hint, tt.secondChosenNode, tt.secondOtherNodes, cycleCount)
 
 			batchEmpty := batch.state == nil || batch.state.sortedNodes == nil || batch.state.sortedNodes.Len() == 0
 			expectedEmpty := tt.expectedState == nil
@@ -837,7 +837,7 @@ func TestBatchRescore(t *testing.T) {
 				{Name: "n1", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: n1CachedScore}}},
 			})
 			batch.GetNodeHint(ctx, pod1, sig, framework.NewCycleState(), 1)
-			batch.StoreScheduleResults(ctx, nil, nil, []byte("sig"), "", "n2", cachedNodes, 1)
+			batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), []byte("sig"), "", "n2", cachedNodes, 1)
 
 			// n2 (last chosen node) must be in the lister for refreshHintCandidates
 			// to proceed. n1 (cached) is omitted when cachedNodeMissing is set to
@@ -918,7 +918,7 @@ func TestBatchRescoreChain(t *testing.T) {
 		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: n1CachedScore}}},
 	})
 	batch.GetNodeHint(ctx, pod1, sig, framework.NewCycleState(), 1)
-	batch.StoreScheduleResults(ctx, nil, nil, []byte("sig"), "", "n2", otherNodes, 1)
+	batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), []byte("sig"), "", "n2", otherNodes, 1)
 
 	n1Info := framework.NewNodeInfo()
 	n1Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "n1"}})
@@ -934,7 +934,7 @@ func TestBatchRescoreChain(t *testing.T) {
 	if hint2 != "n2" {
 		t.Fatalf("pod2: got hint %q, want %q", hint2, "n2")
 	}
-	batch.StoreScheduleResults(ctx, nil, nil, []byte("sig"), hint2, "n2", nil, 2)
+	batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), []byte("sig"), hint2, "n2", nil, 2)
 
 	// Pod3: rescore fires again, n2 wins again.
 	// n1 must remain in state for a potential pod4.
@@ -1024,7 +1024,7 @@ func TestBatchMetricsOtherPaths(t *testing.T) {
 		{
 			name: "hint given but a different node was chosen",
 			run: func(ctx context.Context, batch *OpportunisticBatch) {
-				batch.StoreScheduleResults(ctx, nil, nil, sig, "n1", "n2", otherNodes(), 1)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "n1", "n2", otherNodes(), 1)
 			},
 			wantAttempts:     map[string]int{metrics.BatchAttemptHintNotUsed: 1},
 			wantStoreResults: map[string]int{metrics.StoreResultStored: 1},
@@ -1032,31 +1032,31 @@ func TestBatchMetricsOtherPaths(t *testing.T) {
 		{
 			name: "pod without a signature clears the state",
 			run: func(ctx context.Context, batch *OpportunisticBatch) {
-				batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n2", otherNodes(), 1)
-				batch.StoreScheduleResults(ctx, nil, nil, nil, "", "n3", otherNodes(), 2)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n2", otherNodes(), 1)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), nil, "", "n3", otherNodes(), 2)
 			},
 			wantStoreResults: map[string]int{metrics.StoreResultStored: 1, metrics.StoreResultPodNotBatchable: 1},
 		},
 		{
 			name: "pod with no other nodes clears the state",
 			run: func(ctx context.Context, batch *OpportunisticBatch) {
-				batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n2", otherNodes(), 1)
-				batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n3", nil, 2)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n2", otherNodes(), 1)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n3", nil, 2)
 			},
 			wantStoreResults: map[string]int{metrics.StoreResultStored: 1, metrics.StoreResultEmptyList: 1},
 		},
 		{
 			name: "pods that can't seed a batch are counted with no state",
 			run: func(ctx context.Context, batch *OpportunisticBatch) {
-				batch.StoreScheduleResults(ctx, nil, nil, nil, "", "n3", nil, 1)
-				batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n3", nil, 2)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), nil, "", "n3", nil, 1)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n3", nil, 2)
 			},
 			wantStoreResults: map[string]int{metrics.StoreResultPodNotBatchable: 1, metrics.StoreResultEmptyList: 1},
 		},
 		{
 			name: "batch state older than maxBatchAge expires",
 			run: func(ctx context.Context, batch *OpportunisticBatch) {
-				batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n2", otherNodes(), 1)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n2", otherNodes(), 1)
 				batch.state.creationTime = time.Now().Add(-2 * time.Minute)
 				batch.GetNodeHint(ctx, pod, sig, framework.NewCycleState(), 2)
 			},
@@ -1067,7 +1067,7 @@ func TestBatchMetricsOtherPaths(t *testing.T) {
 		{
 			name: "a flush is reported once when the following pods fail to schedule",
 			run: func(ctx context.Context, batch *OpportunisticBatch) {
-				batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n2", otherNodes(), 1)
+				batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n2", otherNodes(), 1)
 				for cycle := int64(2); cycle <= 4; cycle++ {
 					batch.GetNodeHint(ctx, pod, fwk.PodSignature("other"), framework.NewCycleState(), cycle)
 				}
@@ -1123,7 +1123,7 @@ func TestBatchSetDisabled(t *testing.T) {
 	state := framework.NewCycleState()
 
 	// Seed batch state in cycle 1.
-	batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
+	batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
 	if batch.state == nil {
 		t.Fatal("expected non-nil batch state before disabling")
 	}
@@ -1136,7 +1136,7 @@ func TestBatchSetDisabled(t *testing.T) {
 	if hint := batch.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
 		t.Fatalf("expected empty hint while disabled, got %q", hint)
 	}
-	batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n1", newTestNodes([]string{"n2"}), 1)
+	batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n1", newTestNodes([]string{"n2"}), 1)
 	if batch.state != nil {
 		t.Fatal("expected StoreScheduleResults to be ignored while disabled")
 	}
@@ -1146,7 +1146,7 @@ func TestBatchSetDisabled(t *testing.T) {
 	if hint := batch.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
 		t.Fatalf("expected empty hint immediately after SetDisabled(false), got %q", hint)
 	}
-	batch.StoreScheduleResults(ctx, nil, nil, sig, "", "n3", newTestNodes([]string{"n1"}), 2)
+	batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n3", newTestNodes([]string{"n1"}), 2)
 	if hint := batch.GetNodeHint(ctx, pod3, sig, state, 2); hint != "n1" {
 		t.Fatalf("expected hint %q after re-enabling, got %q", "n1", hint)
 	}
@@ -1702,7 +1702,7 @@ func TestRunPodGroupPostFilterPluginsBatching(t *testing.T) {
 				if fwkImpl.batch == nil {
 					t.Fatal("expected non-nil batch when OpportunisticBatching is enabled")
 				}
-				f.StoreScheduleResults(ctx, nil, nil, sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
+				f.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
 				if fwkImpl.batch.state == nil {
 					t.Fatal("expected non-nil batch state before RunPodGroupPostFilterPlugins")
 				}
@@ -1723,7 +1723,7 @@ func TestRunPodGroupPostFilterPluginsBatching(t *testing.T) {
 					if hint := f.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
 						t.Errorf("expected empty hint inside RunPodGroupPostFilterPlugins, got %q", hint)
 					}
-					f.StoreScheduleResults(ctx, nil, nil, sig, "", "n1", newTestNodes([]string{"n2"}), 1)
+					f.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n1", newTestNodes([]string{"n2"}), 1)
 					if fwkImpl.batch.state != nil {
 						t.Error("expected StoreScheduleResults to be ignored inside RunPodGroupPostFilterPlugins")
 					}
@@ -1746,7 +1746,7 @@ func TestRunPodGroupPostFilterPluginsBatching(t *testing.T) {
 				if hint := f.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
 					t.Fatalf("expected empty hint immediately after RunPodGroupPostFilterPlugins, got %q", hint)
 				}
-				f.StoreScheduleResults(ctx, nil, nil, sig, "", "n3", newTestNodes([]string{"n1"}), 2)
+				f.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n3", newTestNodes([]string{"n1"}), 2)
 				if hint := f.GetNodeHint(ctx, pod3, sig, state, 2); hint != "n1" {
 					t.Fatalf("expected hint %q after RunPodGroupPostFilterPlugins re-enables batching, got %q", "n1", hint)
 				}

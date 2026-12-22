@@ -64,6 +64,10 @@ func (pl *PodTopologySpread) SignPodWithClusterState(_ context.Context, pod *v1.
 //
 // The listers are not read again: a Service changing since signing would let the counts disagree
 // with the stored signature.
+//
+// The framework only calls it when the plugin scores. A Filter-only profile writes no PreScore
+// state, which would refuse every batch; SignPodWithClusterState still refuses pods whose default
+// DoNotSchedule constraints apply there.
 func (pl *PodTopologySpread) ValidateBatchStart(_ context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) *fwk.Status {
 	refuse := func(reason string) *fwk.Status {
 		return fwk.NewStatus(fwk.Unschedulable, reason)
@@ -121,35 +125,30 @@ type spreadPreScoreExtensions struct {
 // AddPod applies PreScore's counting rules to placedPod. Batch pods share their signature, which
 // covers the namespace, the constraints and the node inclusion inputs, so placedPod stands in for
 // the pod the counts were built for. Hostname counts are not kept in the state; Score reads them
-// from the snapshot, so they only change the placed node's score.
+// from the snapshot, so they only change the placed node's score. The other nodes need rescoring
+// only if a domain count changed.
 func (e spreadPreScoreExtensions) AddPod(ctx context.Context, state fwk.CycleState, placedPod *v1.Pod, nodeInfo fwk.NodeInfo) (bool, *fwk.Status) {
 	s, err := getPreScoreState(state)
 	if err != nil {
 		return false, fwk.AsStatus(err)
 	}
-	rescoreOtherNodes := false
-	for _, c := range s.Constraints {
-		if c.TopologyKey != v1.LabelHostname {
-			rescoreOtherNodes = true
-			break
-		}
-	}
 	node := nodeInfo.Node()
 	if node == nil || placedPod.DeletionTimestamp != nil || s.IgnoredNodes.Has(node.Name) {
-		return rescoreOtherNodes, nil
+		return false, nil
 	}
 	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(placedPod)
 	if !e.pl.enableNodeInclusionPolicyInPodTopologySpread {
 		if match, _ := requiredNodeAffinity.Match(node); !match {
-			return rescoreOtherNodes, nil
+			return false, nil
 		}
 	}
 	requireAllTopologies := len(placedPod.Spec.TopologySpreadConstraints) > 0 || !e.pl.systemDefaulted
 	if requireAllTopologies && !nodeLabelsMatchSpreadConstraints(node.Labels, s.Constraints) {
-		return rescoreOtherNodes, nil
+		return false, nil
 	}
 	logger := klog.FromContext(ctx)
 	placedInfo := []fwk.PodInfo{&framework.PodInfo{Pod: placedPod}}
+	changed := false
 	for i, c := range s.Constraints {
 		if c.TopologyKey == v1.LabelHostname {
 			continue
@@ -162,7 +161,10 @@ func (e spreadPreScoreExtensions) AddPod(ctx context.Context, state fwk.CycleSta
 		if cnt == nil {
 			continue
 		}
-		*cnt += int64(countPodsMatchSelector(placedInfo, c.Selector, placedPod.Namespace))
+		if n := countPodsMatchSelector(placedInfo, c.Selector, placedPod.Namespace); n > 0 {
+			*cnt += int64(n)
+			changed = true
+		}
 	}
-	return rescoreOtherNodes, nil
+	return changed, nil
 }

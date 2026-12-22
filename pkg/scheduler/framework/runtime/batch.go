@@ -235,7 +235,10 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, pod *v1.P
 			"profile", b.handle.ProfileName(), "cycleCount", cycleCount, "chosenNode", chosenNode)
 		metrics.BatchAttemptStats.WithLabelValues(b.handle.ProfileName(), metrics.BatchAttemptHintUsed).Inc()
 		b.batchedPods++
-		b.addPod(ctx, pod, chosenNode, cycleCount)
+		if reason, err := b.addPod(ctx, pod, chosenNode); reason != "" {
+			b.logUnusableState(logger, cycleCount, reason, err)
+			b.state = nil
+		}
 		return
 	}
 
@@ -251,6 +254,12 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, pod *v1.P
 	// We will check this against the next pod when we give the
 	// next hint.
 	if signature != nil && otherNodes != nil && otherNodes.Len() > 0 {
+		if pod == nil {
+			// Cluster-state signers and AddPod need the pod.
+			metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultBatchRefused).Inc()
+			b.state = nil
+			return
+		}
 		// The batch start is validated against the fragments just signed, not a second read of
 		// the cluster, so the batch's PreScore state matches the signature it is stored under.
 		clusterSignature, signed := b.handle.SignPodWithClusterState(ctx, pod)
@@ -271,7 +280,11 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, pod *v1.P
 			return
 		}
 		// The first pod's PreScore state doesn't include the first pod; count its placement.
-		if !b.addPod(ctx, pod, chosenNode, cycleCount) {
+		if reason, err := b.addPod(ctx, pod, chosenNode); reason != "" {
+			logger.V(4).Info("OpportunisticBatch refused to start a batch because the first pod's placement can't be counted",
+				"profile", b.handle.ProfileName(), "cycleCount", cycleCount, "reason", reason, "err", err)
+			metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultBatchRefused).Inc()
+			b.state = nil
 			return
 		}
 		metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultStored).Inc()
@@ -445,39 +458,35 @@ func (b *OpportunisticBatch) hasPreScoreExtensions() bool {
 }
 
 // addPod counts the placement in the batch's PreScore state. If the node can't be found or a
-// plugin can't count the pod, the state can't be kept right, so the batch is dropped and false is
-// returned.
-func (b *OpportunisticBatch) addPod(ctx context.Context, pod *v1.Pod, nodeName string, cycleCount int64) bool {
+// plugin can't count the pod, the state can't be kept right: it returns the flush reason and the
+// caller drops the batch.
+func (b *OpportunisticBatch) addPod(ctx context.Context, pod *v1.Pod, nodeName string) (reason string, err error) {
 	if pod == nil || !b.hasPreScoreExtensions() {
-		return true
+		return "", nil
 	}
-	logger := klog.FromContext(ctx)
 	nodeInfo, err := b.handle.SnapshotSharedLister().NodeInfos().Get(nodeName)
 	if err != nil || nodeInfo == nil {
-		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNodeMissing, err)
-		b.state = nil
-		return false
+		return metrics.BatchFlushNodeMissing, err
 	}
 	for _, e := range b.state.extensions {
 		rescoreOtherNodes, status := e.ext.AddPod(ctx, b.state.cycleState, pod, nodeInfo)
 		if !status.IsSuccess() {
-			b.logUnusableState(logger, cycleCount, metrics.BatchFlushAddPodError, fmt.Errorf("plugin %q AddPod returned %v", e.name, status))
-			b.state = nil
-			return false
+			return metrics.BatchFlushAddPodError, fmt.Errorf("plugin %q AddPod returned %s: %s", e.name, status.Code(), status.Message())
 		}
 		if rescoreOtherNodes {
 			b.state.needsRescore.Insert(e.name)
 		}
 	}
-	return true
+	return "", nil
 }
 
 // rescoreCachedNodes re-runs Score on every cached node for the PreScoreExtensions plugins whose
 // placements changed the other nodes' raw scores, using the batch's CycleState, and re-normalizes
-// only their column. The placed node isn't in the cached list, so the other plugins' cached scores
-// are kept, as they are without PreScoreExtensions.
+// the column of every PreScoreExtensions plugin: the cached scores were normalized together with
+// the node just dropped from the candidates. The other plugins' cached scores are kept, as they
+// are without PreScoreExtensions.
 func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, cycleCount int64) bool {
-	if !b.hasPreScoreExtensions() || b.state.needsRescore.Len() == 0 {
+	if !b.hasPreScoreExtensions() {
 		return true
 	}
 	logger := klog.FromContext(ctx)
@@ -488,12 +497,11 @@ func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod
 		return false
 	}
 	for _, e := range b.state.extensions {
-		if !b.state.needsRescore.Has(e.name) {
-			continue
-		}
-		if status := b.handle.RescorePluginRawScores(ctx, b.state.cycleState, pod, e.name, nodeInfos, scores); !status.IsSuccess() {
-			b.logUnusableState(logger, cycleCount, metrics.BatchFlushRescoreError, status.AsError())
-			return false
+		if b.state.needsRescore.Has(e.name) {
+			if status := b.handle.RescorePluginRawScores(ctx, b.state.cycleState, pod, e.name, nodeInfos, scores); !status.IsSuccess() {
+				b.logUnusableState(logger, cycleCount, metrics.BatchFlushRescoreError, status.AsError())
+				return false
+			}
 		}
 		if status := b.handle.NormalizePluginScores(ctx, b.state.cycleState, pod, e.name, scores); !status.IsSuccess() {
 			b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())

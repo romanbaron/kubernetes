@@ -66,6 +66,10 @@ func SignPodWithClusterState(ctx context.Context, plugins []fwk.ClusterStateSign
 // plugin must check that its PreScore state was built for exactly the fragments signed, not read
 // the cluster again.
 //
+// The framework only validates with plugins enabled at both PreScore and Score; with any other
+// configuration there is no PreScore state to check. Such a profile still signs the plugin's
+// cluster state, so the plugin can still refuse to sign pods.
+//
 // The interface is internal to kube-scheduler and only used by opportunistic batching.
 type BatchStartValidator interface {
 	fwk.ClusterStateSignPlugin

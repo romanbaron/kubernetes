@@ -447,6 +447,60 @@ func TestSpreadPreScoreExtensionsRescoreOtherNodes(t *testing.T) {
 	}
 }
 
+// TestSpreadPreScoreExtensionsNoCountChange checks that placements that leave every domain count
+// unchanged don't ask the batch to rescore the other cached nodes.
+func TestSpreadPreScoreExtensionsNoCountChange(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	nodes := append(batchTestNodes(),
+		// No zone label: ignored by the explicit zone constraint.
+		st.MakeNode().Name("node-c").Label(v1.LabelHostname, "node-c").Obj())
+	args := config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting}
+	pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(nil, nodes), nil)
+	p := pl.(*PodTopologySpread)
+	newPod := func(name string, labels map[string]string) *v1.Pod {
+		pod := st.MakePod().Name(name).Namespace("ns1").Labels(labels).Obj()
+		pod.Spec.TopologySpreadConstraints = []v1.TopologySpreadConstraint{{
+			MaxSkew:           1,
+			TopologyKey:       v1.LabelTopologyZone,
+			WhenUnsatisfiable: v1.ScheduleAnyway,
+			LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+		}}
+		return pod
+	}
+	first := newPod("p1", map[string]string{"app": "web"})
+	state := scoreFirstPod(ctx, t, p, first)
+	if !mustPreScoreState(t, state).IgnoredNodes.Has("node-c") {
+		t.Fatal("node-c must be ignored for the test to cover ignored nodes")
+	}
+	terminating := newPod("p3", map[string]string{"app": "web"})
+	terminating.DeletionTimestamp = &metav1.Time{}
+
+	for _, c := range []struct {
+		name string
+		pod  *v1.Pod
+		node string
+		want bool
+	}{
+		{"selector matches", newPod("p2", map[string]string{"app": "web"}), "node-a", true},
+		{"selector doesn't match", newPod("p4", map[string]string{"app": "other"}), "node-a", false},
+		{"terminating pod", terminating, "node-a", false},
+		{"ignored node", newPod("p5", map[string]string{"app": "web"}), "node-c", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before := podCounts(mustPreScoreState(t, state))
+			batchState := state.Clone()
+			if got := addPod(ctx, t, p, batchState, c.pod, c.node); got != c.want {
+				t.Errorf("rescoreOtherNodes: got %v, want %v", got, c.want)
+			}
+			if changed := !cmp.Equal(before, podCounts(mustPreScoreState(t, batchState))); changed != c.want {
+				t.Errorf("counts changed: got %v, want %v", changed, c.want)
+			}
+		})
+	}
+}
+
 // TestPreScoreStateCloneIsolation checks that a clone shares no mutable state with the original.
 func TestPreScoreStateCloneIsolation(t *testing.T) {
 	one := int64(1)
