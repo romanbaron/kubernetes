@@ -19,6 +19,7 @@ package cache
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 	"time"
 
@@ -145,7 +146,8 @@ func randomAffinityPod(r *rand.Rand, i int, node string) *v1.Pod {
 }
 
 // TestAffinityLabelKeysMatchWalk checks that the snapshot's index agrees with walking the pods,
-// after random sequences of cache changes and of in-cycle assume and forget in the snapshot.
+// after random sequences of cache changes, of in-cycle assume and forget in the snapshot, and of
+// mutation sessions adding and removing pods.
 func TestAffinityLabelKeysMatchWalk(t *testing.T) {
 	for seed := range int64(20) {
 		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
@@ -171,7 +173,7 @@ func TestAffinityLabelKeysMatchWalk(t *testing.T) {
 
 			for step := range 200 {
 				var op string
-				switch k := r.Intn(7); {
+				switch k := r.Intn(8); {
 				case k == 0 || len(added)+len(assumed) == 0:
 					op = "add"
 					p := newPod()
@@ -217,6 +219,53 @@ func TestAffinityLabelKeysMatchWalk(t *testing.T) {
 					added, p = pick(added)
 					if err := cache.RemovePod(logger, p); err != nil {
 						t.Fatal(err)
+					}
+				case k == 6:
+					op = "mutation session"
+					if err := cache.UpdateSnapshot(logger, snapshot); err != nil {
+						t.Fatal(err)
+					}
+					before := map[string][]string{}
+					for _, ns := range affinityTestNamespaces {
+						before[ns] = sets.List(snapshot.AffinityLabelKeys(ns))
+					}
+					if err := snapshot.StartMutations(); err != nil {
+						t.Fatal(err)
+					}
+					// Pods the snapshot holds that the session may remove.
+					held := slices.Clone(added)
+					for range 1 + r.Intn(6) {
+						var what string
+						if len(held) > 0 && r.Intn(2) == 0 {
+							var p *v1.Pod
+							held, p = pick(held)
+							if err := snapshot.RemovePod(logger, p, p.Spec.NodeName); err != nil {
+								t.Fatal(err)
+							}
+							what = "removing " + p.Name
+						} else {
+							p := newPod()
+							p.UID = types.UID(fmt.Sprintf("in-session-%d", next))
+							pi, err := framework.NewPodInfo(p)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if err := snapshot.AddPod(pi, p.Spec.NodeName); err != nil {
+								t.Fatal(err)
+							}
+							held = append(held, p)
+							what = "adding " + p.Name
+						}
+						checkAffinityLabelKeys(t, snapshot, fmt.Sprintf("step %d: after %s in a mutation session", step, what))
+					}
+					if err := snapshot.EndMutations(); err != nil {
+						t.Fatal(err)
+					}
+					checkAffinityLabelKeys(t, snapshot, fmt.Sprintf("step %d: after EndMutations", step))
+					for _, ns := range affinityTestNamespaces {
+						if diff := cmp.Diff(before[ns], sets.List(snapshot.AffinityLabelKeys(ns))); diff != "" {
+							t.Fatalf("step %d: keys for namespace %s not restored by EndMutations (-before +after):\n%s", step, ns, diff)
+						}
 					}
 				default:
 					op = "in-cycle assume and forget"

@@ -141,6 +141,10 @@ type Snapshot struct {
 	affinityLabelKeys           *framework.AffinityLabelKeys
 	affinityLabelKeysGeneration int64
 	affinityLabelKeysCopied     bool
+	// affinityLabelKeysExact is set during a mutation session once affinityLabelKeys holds the
+	// exact counts of the snapshot's pods, which RemovePod needs: uncounting a pod from lagging
+	// counts could drop a key that another pod still selects on.
+	affinityLabelKeysExact bool
 }
 
 var _ fwk.SharedLister = &Snapshot{}
@@ -316,6 +320,7 @@ func (s *Snapshot) StartMutations() error {
 	maps.Copy(s.usedPVCRefCounts, s.snapshotBackup.usedPVCRefCounts)
 
 	s.affinityLabelKeys = s.snapshotBackup.affinityLabelKeys.Clone()
+	s.affinityLabelKeysExact = false
 
 	// Pods assumed or forgotten during the session are undone by EndMutations, so their
 	// bookkeeping must be too: otherwise the next UpdateSnapshot would forget a pod that the
@@ -888,6 +893,7 @@ func (s *Snapshot) AddPod(podInfo fwk.PodInfo, nodeName string) error {
 	for pvcKey := range framework.PodPVCKeys(pod) {
 		s.usedPVCRefCounts[pvcKey]++
 	}
+	s.affinityLabelKeys.AddPod(pod)
 
 	if s.genericWorkloadEnabled && pod.Spec.SchedulingGroup != nil {
 		pgKey := fwk.PodGroupKey(pod.Namespace, *pod.Spec.SchedulingGroup.PodGroupName)
@@ -915,9 +921,18 @@ func (s *Snapshot) RemovePod(logger klog.Logger, pod *v1.Pod, nodeName string) e
 	hadPodsWithAffinity := len(nodeInfo.PodsWithAffinity) > 0
 	hadPodsWithRequiredAntiAffinity := len(nodeInfo.PodsWithRequiredAntiAffinity) > 0
 	hadPodsWithRequiredNonHostScopedAntiAffinity := len(nodeInfo.PodsWithRequiredNonHostScopedAntiAffinity) > 0
+	// The keys counted are those of the pod the node holds, which pod may not match.
+	removed := heldPod(nodeInfo, pod)
 
 	if err := nodeInfo.RemovePod(logger, pod); err != nil {
 		return err
+	}
+	if removed != nil {
+		if !s.affinityLabelKeysExact {
+			s.recountAffinityLabelKeys()
+		} else {
+			s.affinityLabelKeys.RemovePod(removed)
+		}
 	}
 
 	havePodsWithAffinity := len(nodeInfo.PodsWithAffinity) > 0
@@ -949,6 +964,33 @@ func (s *Snapshot) RemovePod(logger klog.Logger, pod *v1.Pod, nodeName string) e
 
 	if len(nodeInfo.Pods) == 0 && nodeInfo.Node() == nil {
 		delete(s.nodeInfoMap, nodeName)
+	}
+	return nil
+}
+
+// recountAffinityLabelKeys replaces affinityLabelKeys with the counts of the pods the snapshot
+// holds. The copy restored by EndMutations is not modified.
+func (s *Snapshot) recountAffinityLabelKeys() {
+	keys := framework.NewAffinityLabelKeys()
+	for _, nodeInfo := range s.nodeInfoMap {
+		for _, p := range nodeInfo.PodsWithAffinity {
+			keys.AddPod(p.GetPod())
+		}
+	}
+	s.affinityLabelKeys = keys
+	s.affinityLabelKeysExact = true
+}
+
+// heldPod returns the pod of nodeInfo with the key of pod, or nil if there is none.
+func heldPod(nodeInfo *framework.NodeInfo, pod *v1.Pod) *v1.Pod {
+	key, err := framework.GetPodKey(pod)
+	if err != nil {
+		return nil
+	}
+	for _, p := range nodeInfo.Pods {
+		if k, err := framework.GetPodKey(p.GetPod()); err == nil && k == key {
+			return p.GetPod()
+		}
 	}
 	return nil
 }
