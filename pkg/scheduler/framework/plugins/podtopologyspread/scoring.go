@@ -72,7 +72,7 @@ func (s *preScoreState) Clone() fwk.StateData {
 // 1) s.TopologyPairToPodCounts: keyed with both eligible topology pair and node names.
 // 2) s.IgnoredNodes: the set of nodes that shouldn't be scored.
 // 3) s.TopologyNormalizingWeight: The weight to be given to each constraint based on the number of values in a topology.
-func (pl *PodTopologySpread) initPreScoreState(s *preScoreState, pod *v1.Pod, filteredNodes []fwk.NodeInfo, requireAllTopologies bool) error {
+func (pl *PodTopologySpread) initPreScoreState(ctx context.Context, cycleState fwk.CycleState, s *preScoreState, pod *v1.Pod, filteredNodes []fwk.NodeInfo, requireAllTopologies bool) error {
 	var err error
 	if len(pod.Spec.TopologySpreadConstraints) > 0 {
 		s.Constraints, err = pl.filterTopologySpreadConstraints(
@@ -84,7 +84,7 @@ func (pl *PodTopologySpread) initPreScoreState(s *preScoreState, pod *v1.Pod, fi
 			return fmt.Errorf("obtaining pod's soft topology spread constraints: %w", err)
 		}
 	} else {
-		s.Constraints, err = pl.buildDefaultConstraints(pod, v1.ScheduleAnyway)
+		s.Constraints, err = pl.buildDefaultConstraints(pod, v1.ScheduleAnyway, pl.cycleDefaultSelector(ctx, cycleState, pod))
 		if err != nil {
 			return fmt.Errorf("setting default soft topology spread constraints: %w", err)
 		}
@@ -154,7 +154,7 @@ func (pl *PodTopologySpread) PreScore(
 	// non-system-default spreading rules. This allows nodes that don't have a
 	// zone label to still have hostname spreading.
 	requireAllTopologies := len(pod.Spec.TopologySpreadConstraints) > 0 || !pl.systemDefaulted
-	err = pl.initPreScoreState(state, pod, filteredNodes, requireAllTopologies)
+	err = pl.initPreScoreState(ctx, cycleState, state, pod, filteredNodes, requireAllTopologies)
 	if err != nil {
 		return fwk.AsStatus(fmt.Errorf("calculating preScoreState: %w", err))
 	}

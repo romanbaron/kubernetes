@@ -78,7 +78,6 @@ type frameworkImpl struct {
 	permitPlugins           []fwk.PermitPlugin
 	batchablePlugins        []fwk.SignPlugin
 	clusterStateSignPlugins []fwk.ClusterStateSignPlugin
-	batchStartValidators    []framework.BatchStartValidator
 	// preScoreExtensionPlugins are the plugins with PreScoreExtensions that are enabled at both
 	// PreScore and Score.
 	preScoreExtensionPlugins  []framework.PreScoreExtensionsProvider
@@ -1033,8 +1032,8 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 			"profile", f.profileName, "plugins", unsupportedPlugins.UnsortedList())
 	}
 
-	// A plugin that only filters has no PreScore state for the batch to update or validate, and
-	// one without Score has nothing to rescore.
+	// A plugin that only filters has no PreScore state for the batch to update, and one without
+	// Score has nothing to rescore.
 	scoring := sets.New[string]()
 	for _, pl := range f.scorePlugins {
 		scoring.Insert(pl.Name())
@@ -1045,11 +1044,6 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 		}
 		if p, ok := pl.(framework.PreScoreExtensionsProvider); ok {
 			f.preScoreExtensionPlugins = append(f.preScoreExtensionPlugins, p)
-		}
-		// The validators check the PreScore state of the batch's first pod, which a plugin that
-		// isn't scoring never writes.
-		if v, ok := pl.(framework.BatchStartValidator); ok {
-			f.batchStartValidators = append(f.batchStartValidators, v)
 		}
 	}
 }
@@ -2056,12 +2050,6 @@ func (f *frameworkImpl) StoreScheduleResults(ctx context.Context, pod *v1.Pod, s
 
 func (f *frameworkImpl) SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments) {
 	return framework.SignPodWithClusterState(ctx, f.clusterStateSignPlugins, pod)
-}
-
-// ValidateBatchStart reports whether the BatchStartValidator plugins let pod start a batch keyed
-// by the cluster-state fragments signed.
-func (f *frameworkImpl) ValidateBatchStart(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) bool {
-	return framework.ValidateBatchStart(ctx, f.batchStartValidators, state, pod, signed)
 }
 
 // PreScoreExtensionPlugins returns the plugins with PreScoreExtensions that are enabled at both

@@ -47,7 +47,6 @@ type batchHandle interface {
 	runRawScorePluginsWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
 	normalizeScoresWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, scores []fwk.NodePluginScores) *fwk.Status
 	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, framework.ClusterStateFragments)
-	ValidateBatchStart(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) bool
 	PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider
 	RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status
 	NormalizePluginScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, scores []fwk.NodePluginScores) *fwk.Status
@@ -260,10 +259,10 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, pod *v1.P
 			b.state = nil
 			return
 		}
-		// The batch start is validated against the fragments just signed, not a second read of
-		// the cluster, so the batch's PreScore state matches the signature it is stored under.
-		clusterSignature, signed := b.handle.SignPodWithClusterState(ctx, pod)
-		if clusterSignature == nil || !b.handle.ValidateBatchStart(ctx, state, pod, signed) {
+		// The attempt's PreFilter and PreScore read the cluster state from the same memo, so the
+		// batch's PreScore state matches the signature it is stored under.
+		clusterSignature := b.clusterSignature(ctx, state, pod)
+		if clusterSignature == nil {
 			metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultBatchRefused).Inc()
 			b.state = nil
 			return
@@ -365,13 +364,23 @@ func (b *OpportunisticBatch) batchStateCompatible(ctx context.Context, pod *v1.P
 	}
 
 	// Signed last: it reads the cluster state, which costs more than the checks above.
-	if clusterSignature, _ := b.handle.SignPodWithClusterState(ctx, pod); clusterSignature == nil || !bytes.Equal(clusterSignature, b.state.clusterSignature) {
+	if clusterSignature := b.clusterSignature(ctx, state, pod); clusterSignature == nil || !bytes.Equal(clusterSignature, b.state.clusterSignature) {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushClusterStateMismatch)
 		return false
 	}
 
 	// Our state matches with our new pod and is useable
 	return true
+}
+
+// clusterSignature returns the pod's cluster-state signature from the attempt's memo in state.
+// Without a memo, it signs the cluster state now.
+func (b *OpportunisticBatch) clusterSignature(ctx context.Context, state fwk.CycleState, pod *v1.Pod) fwk.PodSignature {
+	if signature, _, ok := framework.ResolveClusterState(ctx, state); ok {
+		return signature
+	}
+	signature, _ := b.handle.SignPodWithClusterState(ctx, pod)
+	return signature
 }
 
 // refreshHintCandidates checks if the last chosen node is still feasible for the new pod,

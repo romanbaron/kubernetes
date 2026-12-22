@@ -18,6 +18,7 @@ package podtopologyspread
 
 import (
 	"context"
+	"encoding/json"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -30,85 +31,66 @@ import (
 
 var (
 	_ fwk.ClusterStateSignPlugin           = &PodTopologySpread{}
-	_ framework.BatchStartValidator        = &PodTopologySpread{}
 	_ framework.PreScoreExtensionsProvider = &PodTopologySpread{}
 	_ framework.PreScoreExtensions         = spreadPreScoreExtensions{}
 )
 
 const defaultSelectorSignerName = "PodTopologySpread.DefaultSelector"
 
+// defaultSelectorFragment carries the default constraints' selector in the attempt's cluster
+// state, so PreFilter and PreScore can use the selector that was signed. It is signed as the
+// selector's string.
+type defaultSelectorFragment struct {
+	selector labels.Selector
+}
+
+func (f defaultSelectorFragment) MarshalJSON() ([]byte, error) {
+	return json.Marshal(f.selector.String())
+}
+
 // SignPodWithClusterState signs the selector of the default constraints, which the Services and
 // controllers selecting the pod determine. Explicit constraints are in the pod signature. An empty
 // selector means the default constraints don't apply and this plugin doesn't score the pod.
 // Default DoNotSchedule constraints that apply can change other nodes' feasibility, so those pods
-// are not signed.
+// are not signed; the selector is still returned with the non-success status, so that PreFilter
+// enforces the constraints with the selector read for the attempt.
 func (pl *PodTopologySpread) SignPodWithClusterState(_ context.Context, pod *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	if len(pod.Spec.TopologySpreadConstraints) > 0 || len(pl.defaultConstraints) == 0 {
 		return nil, nil
 	}
 	sel := pl.defaultSelector(pod)
+	fragments := []fwk.SignFragment{{Key: defaultSelectorSignerName, Value: defaultSelectorFragment{selector: sel}}}
 	if !sel.Empty() {
 		for _, c := range pl.defaultConstraints {
 			if c.WhenUnsatisfiable != v1.ScheduleAnyway {
-				return nil, fwk.NewStatus(fwk.Unschedulable, "pods with DoNotSchedule default topology constraints are not signable")
+				return fragments, fwk.NewStatus(fwk.Unschedulable, "pods with DoNotSchedule default topology constraints are not signable")
 			}
 		}
 	}
-	return []fwk.SignFragment{{Key: defaultSelectorSignerName, Value: sel.String()}}, nil
-}
-
-// ValidateBatchStart checks that the first pod's PreScore state was built for the default
-// selector signed into the batch's cluster-state signature. It decides from that state which
-// constraints applied, rather than recomputing them, so the counts the batch updates match the
-// scores that were cached. It accepts only on positive evidence.
-//
-// The listers are not read again: a Service changing since signing would let the counts disagree
-// with the stored signature.
-//
-// The framework only calls it when the plugin scores. A Filter-only profile writes no PreScore
-// state, which would refuse every batch; SignPodWithClusterState still refuses pods whose default
-// DoNotSchedule constraints apply there.
-func (pl *PodTopologySpread) ValidateBatchStart(_ context.Context, state fwk.CycleState, pod *v1.Pod, signed framework.ClusterStateFragments) *fwk.Status {
-	refuse := func(reason string) *fwk.Status {
-		return fwk.NewStatus(fwk.Unschedulable, reason)
-	}
-	explicit := len(pod.Spec.TopologySpreadConstraints) > 0
-	if !explicit && len(pl.defaultConstraints) == 0 {
-		return nil
-	}
-	var signedSelector string
-	if !explicit {
-		var ok bool
-		if signedSelector, ok = signed[defaultSelectorSignerName].(string); !ok {
-			return refuse("default topology spread selector not signed")
-		}
-	}
-	if state.GetSkipScorePlugins().Has(Name) {
-		if explicit {
-			// PreScore only skips explicit ScheduleAnyway constraints when there are no nodes,
-			// which never creates a batch.
-			return refuse("topology spread scoring was skipped")
-		}
-		if signedSelector != "" {
-			// PreScore skipped because nothing selected the pod then, so there are no counts
-			// for the selector signed.
-			return refuse("default topology spread selector appeared since PreScore")
-		}
-		// No Service or controller selected the pod; the signed empty selector covers it.
-		return nil
-	}
-	s, err := getPreScoreState(state)
-	if err != nil || s == nil || len(s.Constraints) == 0 {
-		return refuse("topology spread scoring state unavailable")
-	}
-	if !explicit && s.Constraints[0].Selector.String() != signedSelector {
-		return refuse("default topology spread selector changed since PreScore")
-	}
-	return nil
+	return fragments, nil
 }
 
 func (pl *PodTopologySpread) defaultSelector(pod *v1.Pod) labels.Selector {
 	return helper.DefaultSelector(pod, pl.services, pl.replicationCtrls, pl.replicaSets, pl.statefulSets)
+}
+
+// liveDefaultSelector reads the default constraints' selector from the listers when called.
+func (pl *PodTopologySpread) liveDefaultSelector(pod *v1.Pod) func() labels.Selector {
+	return func() labels.Selector { return pl.defaultSelector(pod) }
+}
+
+// cycleDefaultSelector returns the default constraints' selector of the scheduling attempt that
+// state belongs to: the one in the attempt's cluster state, which batching keys the batch by.
+// Without one, the listers are read.
+func (pl *PodTopologySpread) cycleDefaultSelector(ctx context.Context, state fwk.CycleState, pod *v1.Pod) func() labels.Selector {
+	return func() labels.Selector {
+		if v, ok := framework.ResolveClusterStateFragment(ctx, state, defaultSelectorSignerName); ok {
+			if f, ok := v.(defaultSelectorFragment); ok {
+				return f.selector
+			}
+		}
+		return pl.defaultSelector(pod)
+	}
 }
 
 // PreScoreExtensions returns the batch's incremental update of the spread counts.

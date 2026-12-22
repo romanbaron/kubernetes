@@ -265,7 +265,7 @@ func (pl *PodTopologySpread) isSchedulableAfterTargetPodChange(logger klog.Logge
 		return fwk.Queue, err
 	}
 
-	constraints, err := pl.getConstraints(pod)
+	constraints, err := pl.getConstraints(pod, pl.liveDefaultSelector(pod))
 	if err != nil {
 		return fwk.Queue, err
 	}
@@ -292,7 +292,7 @@ func (pl *PodTopologySpread) isSchedulableAfterAssignedPodChange(logger klog.Log
 		return fwk.QueueSkip, nil
 	}
 
-	constraints, err := pl.getConstraints(pod)
+	constraints, err := pl.getConstraints(pod, pl.liveDefaultSelector(pod))
 	if err != nil {
 		return fwk.Queue, err
 	}
@@ -349,7 +349,7 @@ func (pl *PodTopologySpread) isSchedulableAfterPodLabelChange(logger klog.Logger
 
 // getConstraints extracts topologySpreadConstraint(s) from the Pod spec.
 // If the Pod doesn't have any topologySpreadConstraint, it returns default constraints.
-func (pl *PodTopologySpread) getConstraints(pod *v1.Pod) ([]topologySpreadConstraint, error) {
+func (pl *PodTopologySpread) getConstraints(pod *v1.Pod, defaultSelector func() labels.Selector) ([]topologySpreadConstraint, error) {
 	var constraints []topologySpreadConstraint
 	var err error
 	if len(pod.Spec.TopologySpreadConstraints) > 0 {
@@ -364,7 +364,7 @@ func (pl *PodTopologySpread) getConstraints(pod *v1.Pod) ([]topologySpreadConstr
 			return nil, fmt.Errorf("obtaining pod's hard topology spread constraints: %w", err)
 		}
 	} else {
-		constraints, err = pl.buildDefaultConstraints(pod, v1.DoNotSchedule)
+		constraints, err = pl.buildDefaultConstraints(pod, v1.DoNotSchedule, defaultSelector)
 		if err != nil {
 			return nil, fmt.Errorf("setting default hard topology spread constraints: %w", err)
 		}
@@ -379,7 +379,7 @@ func (pl *PodTopologySpread) isSchedulableAfterNodeChange(logger klog.Logger, po
 		return fwk.Queue, err
 	}
 
-	constraints, err := pl.getConstraints(pod)
+	constraints, err := pl.getConstraints(pod, pl.liveDefaultSelector(pod))
 	if err != nil {
 		return fwk.Queue, err
 	}

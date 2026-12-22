@@ -488,13 +488,14 @@ type Framework interface {
 	// decide how plugins treat the pod. Two pods are interchangeable only if both their pod
 	// signatures and their cluster-state signatures, computed against the same cluster state, are
 	// equal; any cache keyed by pod signatures must compare both. It returns nil if the pod can't
-	// be signed. It also returns the fragments the signature was built from. See
-	// fwk.ClusterStateSignPlugin.
+	// be signed. It also returns the fragments the plugins returned. See
+	// fwk.ClusterStateSignPlugin. It reads the cluster on every call; within a scheduling
+	// attempt, use the attempt's memo instead (see ResolveClusterState).
 	SignPodWithClusterState(ctx context.Context, pod *v1.Pod) (fwk.PodSignature, ClusterStateFragments)
 
 	// StoreScheduleResults stores the results after we have sorted and filtered nodes.
-	// The pod and its cycle state are used to sign its cluster state, validate the batch start
-	// and seed the batch's PreScoreExtensions state.
+	// The pod's cluster-state signature is taken from the attempt's memo in its cycle state,
+	// which also seeds the batch's PreScoreExtensions state.
 	StoreScheduleResults(ctx context.Context, pod *v1.Pod, state fwk.CycleState, signature fwk.PodSignature, hintedNode, chosenNode string, otherNodes SortedScoredNodes, cycleCount int64)
 
 	// IsBatchingDisabled reports whether opportunistic batching is currently disabled on the framework.

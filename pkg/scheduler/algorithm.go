@@ -350,6 +350,14 @@ func (a *SchedulingAlgorithm) filterWithExtenders(ctx context.Context, schedFram
 // filter plugins and filter extenders.
 func (a *SchedulingAlgorithm) findNodesThatFitPod(ctx context.Context, schedFramework framework.Framework, state fwk.CycleState, podInfo *framework.QueuedPodInfo) ([]framework.NodeWithRank, *framework.Diagnosis, string, error) {
 	pod := podInfo.Pod
+	if podInfo.PodSignature != nil && a.opportunisticBatchingEnabled(schedFramework) {
+		// Batching keys a batch by the pod's cluster-state signature, while plugins build their
+		// PreFilter and PreScore state from the same cluster facts. Reading them once for the
+		// attempt keeps the two consistent if the cluster changes in between.
+		framework.InstallClusterStateMemo(state, func(ctx context.Context) (fwk.PodSignature, framework.ClusterStateFragments) {
+			return schedFramework.SignPodWithClusterState(ctx, pod)
+		})
+	}
 	preFilterOutcome, status := a.prefilterNodes(ctx, schedFramework, state, pod)
 	diagnosis := preFilterOutcome.diagnosis
 	if !status.IsSuccess() {

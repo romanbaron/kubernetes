@@ -41,16 +41,9 @@ func (p *fakeClusterStatePlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignFr
 
 func (p *fakeClusterStatePlugin) SignPodWithClusterState(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
 	if p.refuse {
-		return nil, fwk.NewStatus(fwk.Unschedulable, "refused")
+		return p.fragments, fwk.NewStatus(fwk.Unschedulable, "refused")
 	}
 	return p.fragments, nil
-}
-
-func (p *fakeClusterStatePlugin) ValidateBatchStart(context.Context, fwk.CycleState, *v1.Pod, ClusterStateFragments) *fwk.Status {
-	if p.refuse {
-		return fwk.NewStatus(fwk.Unschedulable, "refused")
-	}
-	return nil
 }
 
 func TestSignPodWithClusterState(t *testing.T) {
@@ -58,6 +51,8 @@ func TestSignPodWithClusterState(t *testing.T) {
 		name    string
 		plugins []fwk.ClusterStateSignPlugin
 		want    fwk.PodSignature
+		// wantRefusedFragments are the fragments returned without a signature.
+		wantRefusedFragments ClusterStateFragments
 	}{
 		{
 			name: "no plugins: empty, non-nil signature",
@@ -73,11 +68,12 @@ func TestSignPodWithClusterState(t *testing.T) {
 			want: fwk.PodSignature(`{"a.key":{"k":null},"b.key":"x"}`),
 		},
 		{
-			name: "one refusing plugin: no signature",
+			name: "one refusing plugin: no signature, but the fragments of all plugins",
 			plugins: []fwk.ClusterStateSignPlugin{
+				&fakeClusterStatePlugin{name: "refuser", refuse: true, fragments: []fwk.SignFragment{{Key: "r.key", Value: "y"}}},
 				&fakeClusterStatePlugin{name: "a", fragments: []fwk.SignFragment{{Key: "a.key", Value: "x"}}},
-				&fakeClusterStatePlugin{name: "refuser", refuse: true},
 			},
+			wantRefusedFragments: ClusterStateFragments{"a.key": "x", "r.key": "y"},
 		},
 	}
 	for _, tt := range tests {
@@ -91,8 +87,8 @@ func TestSignPodWithClusterState(t *testing.T) {
 				t.Errorf("signature (-want,+got):\n%s", diff)
 			}
 			if got == nil {
-				if fragments != nil {
-					t.Errorf("fragments without a signature: %v", fragments)
+				if diff := cmp.Diff(tt.wantRefusedFragments, fragments); diff != "" {
+					t.Errorf("fragments without a signature (-want,+got):\n%s", diff)
 				}
 				return
 			}
@@ -118,49 +114,67 @@ func TestSignPodWithClusterState(t *testing.T) {
 	}
 }
 
-func TestValidateBatchStart(t *testing.T) {
-	tests := []struct {
-		name        string
-		plugins     []BatchStartValidator
-		nilPod      bool
-		wantRefused bool
-	}{
-		{
-			name:   "no plugins",
-			nilPod: true,
-		},
-		{
-			name: "all plugins accept",
-			plugins: []BatchStartValidator{
-				&fakeClusterStatePlugin{name: "a"},
-				&fakeClusterStatePlugin{name: "b"},
-			},
-		},
-		{
-			name: "one refusing plugin refuses the batch",
-			plugins: []BatchStartValidator{
-				&fakeClusterStatePlugin{name: "spread"},
-				&fakeClusterStatePlugin{name: "refuser", refuse: true},
-			},
-			wantRefused: true,
-		},
-		{
-			name:        "validation needed but no pod to validate",
-			plugins:     []BatchStartValidator{&fakeClusterStatePlugin{name: "spread"}},
-			nilPod:      true,
-			wantRefused: true,
-		},
+func TestClusterStateMemo(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	calls := 0
+	value := "s1"
+	sign := func(context.Context) (fwk.PodSignature, ClusterStateFragments) {
+		calls++
+		if value == "" {
+			return nil, ClusterStateFragments{"k": value}
+		}
+		return fwk.PodSignature(value), ClusterStateFragments{"k": value}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, ctx := ktesting.NewTestContext(t)
-			pod := &v1.Pod{}
-			if tt.nilPod {
-				pod = nil
-			}
-			if ok := ValidateBatchStart(ctx, tt.plugins, NewCycleState(), pod, ClusterStateFragments{}); ok == tt.wantRefused {
-				t.Errorf("ok: got %v, want %v", ok, !tt.wantRefused)
-			}
-		})
+
+	if _, _, ok := ResolveClusterState(ctx, NewCycleState()); ok {
+		t.Error("resolved a memo that was never installed")
+	}
+	if _, ok := ResolveClusterStateFragment(ctx, nil, "k"); ok {
+		t.Error("resolved a fragment without a cycle state")
+	}
+
+	state := NewCycleState()
+	InstallClusterStateMemo(state, sign)
+	clone := state.Clone()
+	if calls != 0 {
+		t.Fatalf("installing the memo signed %d times, want 0", calls)
+	}
+	sig, _, ok := ResolveClusterState(ctx, clone)
+	if !ok || string(sig) != "s1" {
+		t.Fatalf("first resolution through a clone: got %q, %v; want s1", sig, ok)
+	}
+	value = "s2"
+	if sig, _, _ := ResolveClusterState(ctx, state); string(sig) != "s1" {
+		t.Errorf("the original state after the cluster changed: got %q, want the clone's s1", sig)
+	}
+	if v, ok := ResolveClusterStateFragment(ctx, state.Clone(), "k"); !ok || v != "s1" {
+		t.Errorf("fragment through a later clone: got %v, %v; want s1", v, ok)
+	}
+	if _, ok := ResolveClusterStateFragment(ctx, state, "missing"); ok {
+		t.Error("resolved a fragment no plugin returned")
+	}
+	if calls != 1 {
+		t.Errorf("signed %d times, want 1", calls)
+	}
+
+	// A new attempt gets a new memo, which sees the change.
+	next := NewCycleState()
+	InstallClusterStateMemo(next, sign)
+	if sig, _, _ := ResolveClusterState(ctx, next); string(sig) != "s2" {
+		t.Errorf("next attempt: got %q, want s2", sig)
+	}
+
+	// A pod that can't be signed still gets the fragments, once.
+	value = ""
+	refused := NewCycleState()
+	InstallClusterStateMemo(refused, sign)
+	for range 2 {
+		sig, fragments, _ := ResolveClusterState(ctx, refused)
+		if sig != nil || fragments["k"] != "" {
+			t.Errorf("unsignable attempt: got %q, %v; want no signature and the empty fragment", sig, fragments)
+		}
+	}
+	if calls != 3 {
+		t.Errorf("signed %d times over three attempts, want 3", calls)
 	}
 }

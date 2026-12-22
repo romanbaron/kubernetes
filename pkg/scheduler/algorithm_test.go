@@ -2059,3 +2059,187 @@ func TestSchedulePodOpportunisticBatching(t *testing.T) {
 		})
 	}
 }
+
+// clusterStateCountingPlugin counts how often the pod's cluster state is signed. Its PreScore
+// reads the attempt's cluster state, as PodTopologySpread does for its default selector.
+type clusterStateCountingPlugin struct {
+	rejectPreFilter bool
+	signCalls       atomic.Int32
+	// preScoreSaw records whether PreScore found the attempt's cluster state.
+	preScoreSaw []bool
+}
+
+var (
+	_ fwk.PreFilterPlugin        = &clusterStateCountingPlugin{}
+	_ fwk.FilterPlugin           = &clusterStateCountingPlugin{}
+	_ fwk.PreScorePlugin         = &clusterStateCountingPlugin{}
+	_ fwk.ScorePlugin            = &clusterStateCountingPlugin{}
+	_ fwk.ClusterStateSignPlugin = &clusterStateCountingPlugin{}
+)
+
+func (p *clusterStateCountingPlugin) Name() string { return "ClusterStateCounting" }
+
+func (p *clusterStateCountingPlugin) PreFilter(context.Context, fwk.CycleState, *v1.Pod, []fwk.NodeInfo) (*fwk.PreFilterResult, *fwk.Status) {
+	if p.rejectPreFilter {
+		return nil, fwk.NewStatus(fwk.UnschedulableAndUnresolvable, "rejected")
+	}
+	return nil, nil
+}
+
+func (p *clusterStateCountingPlugin) PreFilterExtensions() fwk.PreFilterExtensions { return nil }
+
+func (p *clusterStateCountingPlugin) Filter(context.Context, fwk.CycleState, *v1.Pod, fwk.NodeInfo) *fwk.Status {
+	return nil
+}
+
+func (p *clusterStateCountingPlugin) PreScore(ctx context.Context, state fwk.CycleState, _ *v1.Pod, _ []fwk.NodeInfo) *fwk.Status {
+	_, _, ok := framework.ResolveClusterState(ctx, state)
+	p.preScoreSaw = append(p.preScoreSaw, ok)
+	return nil
+}
+
+func (p *clusterStateCountingPlugin) Score(context.Context, fwk.CycleState, *v1.Pod, fwk.NodeInfo) (int64, *fwk.Status) {
+	return 0, nil
+}
+
+func (p *clusterStateCountingPlugin) ScoreExtensions() fwk.ScoreExtensions { return nil }
+
+func (p *clusterStateCountingPlugin) SignPod(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	return nil, nil
+}
+
+func (p *clusterStateCountingPlugin) SignPodWithClusterState(context.Context, *v1.Pod) ([]fwk.SignFragment, *fwk.Status) {
+	p.signCalls.Add(1)
+	return []fwk.SignFragment{{Key: "counting", Value: "v"}}, nil
+}
+
+// TestSchedulePodClusterStateSigning checks that each scheduling attempt signs the pod's cluster
+// state at most once, however many steps need it, and not at all when nothing needs it.
+func TestSchedulePodClusterStateSigning(t *testing.T) {
+	tests := []struct {
+		name            string
+		nodes           int
+		opts            []AlgorithmOption
+		batchingOff     bool
+		noPodSignature  bool
+		rejectPreFilter bool
+		// nominated nominates the pods after the first one to node1.
+		nominated bool
+		// wantSignCalls is the total number of signings after each pod.
+		wantSignCalls []int32
+	}{
+		{
+			// The first pod's PreScore signs; storing its results reuses that. The second pod's
+			// lookup signs; rescoring the hinted node and storing reuse that.
+			name:          "cold miss, then warm hit",
+			nodes:         3,
+			wantSignCalls: []int32{1, 2},
+		},
+		{
+			name:            "PreFilter rejection",
+			nodes:           3,
+			rejectPreFilter: true,
+			wantSignCalls:   []int32{0},
+		},
+		{
+			name:          "batching disabled",
+			nodes:         3,
+			batchingOff:   true,
+			wantSignCalls: []int32{0, 0},
+		},
+		{
+			name:           "no pod signature",
+			nodes:          3,
+			noPodSignature: true,
+			wantSignCalls:  []int32{0, 0},
+		},
+		{
+			name:          "single node",
+			nodes:         1,
+			wantSignCalls: []int32{0, 0},
+		},
+		{
+			name:          "first fit",
+			nodes:         3,
+			opts:          []AlgorithmOption{WithFirstFit()},
+			wantSignCalls: []int32{0, 0},
+		},
+		{
+			name:          "nominated pods after a batch started",
+			nodes:         3,
+			nominated:     true,
+			wantSignCalls: []int32{1, 1, 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.OpportunisticBatching, !tt.batchingOff)
+			logger, ctx := ktesting.NewTestContext(t)
+
+			cache := internalcache.New(ctx, nil, false, false)
+			for i := range tt.nodes {
+				cache.AddNode(logger, st.MakeNode().Name(fmt.Sprintf("node%d", i+1)).Obj())
+			}
+			snapshot := internalcache.NewEmptySnapshot()
+			if err := cache.UpdateSnapshot(logger, snapshot); err != nil {
+				t.Fatalf("Failed to update snapshot: %v", err)
+			}
+			pl := &clusterStateCountingPlugin{rejectPreFilter: tt.rejectPreFilter}
+			registerPlugins := []tf.RegisterPluginFunc{
+				tf.RegisterQueueSortPlugin(queuesort.Name, queuesort.New),
+				tf.RegisterBindPlugin(defaultbinder.Name, defaultbinder.New),
+				tf.RegisterPluginAsExtensions(pl.Name(), func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) {
+					return pl, nil
+				}, "PreFilter", "Filter", "PreScore", "Score"),
+			}
+			schedFwk, err := tf.NewFramework(ctx, registerPlugins, "default-scheduler",
+				frameworkruntime.WithSnapshotSharedLister(snapshot),
+				frameworkruntime.WithPodNominator(internalqueue.NewTestQueue(ctx, nil)),
+				frameworkruntime.WithParallelism(1),
+			)
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+			var cycle int64
+			algo, err := NewSchedulingAlgorithm(snapshot, cache, append(slices.Clone(tt.opts), WithCurrentCycleProvider(func() int64 { return cycle }))...)
+			if err != nil {
+				t.Fatalf("Failed to create algorithm: %v", err)
+			}
+
+			var gotSignCalls []int32
+			for i := range tt.wantSignCalls {
+				cycle = int64(i + 1)
+				pod := st.MakePod().Name(fmt.Sprintf("pod-%d", i)).UID(fmt.Sprintf("pod-%d", i)).Namespace(v1.NamespaceDefault).Obj()
+				if tt.nominated && i > 0 {
+					pod.Status.NominatedNodeName = "node1"
+				}
+				podInfo, err := framework.NewPodInfo(pod)
+				if err != nil {
+					t.Fatal(err)
+				}
+				queuedPodInfo := &framework.QueuedPodInfo{PodInfo: podInfo}
+				if !tt.noPodSignature {
+					queuedPodInfo.PodSignature = fwk.PodSignature("sig")
+				}
+				_, err = algo.SchedulePod(ctx, schedFwk, framework.NewCycleState(), queuedPodInfo)
+				if tt.rejectPreFilter {
+					if err == nil {
+						t.Fatal("SchedulePod succeeded despite the PreFilter rejection")
+					}
+				} else if err != nil {
+					t.Fatalf("SchedulePod(pod-%d): %v", i, err)
+				}
+				gotSignCalls = append(gotSignCalls, pl.signCalls.Load())
+			}
+			if diff := cmp.Diff(tt.wantSignCalls, gotSignCalls); diff != "" {
+				t.Errorf("cluster-state signings after each pod (-want,+got):\n%s", diff)
+			}
+			wantMemo := !tt.batchingOff && !tt.noPodSignature
+			for i, saw := range pl.preScoreSaw {
+				if saw != wantMemo {
+					t.Errorf("PreScore call %d found the attempt's cluster state: got %v, want %v", i, saw, wantMemo)
+				}
+			}
+		})
+	}
+}

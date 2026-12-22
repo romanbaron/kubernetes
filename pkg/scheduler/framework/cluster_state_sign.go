@@ -19,6 +19,7 @@ package framework
 import (
 	"context"
 	"encoding/json"
+	"sync"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -31,72 +32,105 @@ type ClusterStateFragments map[string]any
 
 // SignPodWithClusterState combines the cluster-state fragments of plugins for pod. It returns a nil
 // signature if a plugin can't sign the pod, and an empty, non-nil signature if there are no
-// plugins. It also returns the fragments the signature was built from, so that a batch can be
-// validated against exactly the cluster state it is keyed by (see BatchStartValidator).
+// plugins. It also returns the fragments the plugins returned, including those returned alongside
+// a non-success status: a plugin may still need the cluster state it read for a pod it can't
+// sign (see ResolveClusterStateFragment).
 func SignPodWithClusterState(ctx context.Context, plugins []fwk.ClusterStateSignPlugin, pod *v1.Pod) (fwk.PodSignature, ClusterStateFragments) {
 	if len(plugins) == 0 {
 		return fwk.PodSignature{}, ClusterStateFragments{}
 	}
 	logger := klog.FromContext(ctx)
 	sig := ClusterStateFragments{}
+	signable := true
 	for _, pl := range plugins {
 		fragments, status := pl.SignPodWithClusterState(ctx, pod)
+		for _, f := range fragments {
+			sig[f.Key] = f.Value
+		}
 		if !status.IsSuccess() {
 			if status.Code() == fwk.Error {
 				logger.Error(status.AsError(), "SignPodWithClusterState failed for plugin", "plugin", pl.Name(), "pod", klog.KObj(pod))
 			}
 			logger.V(5).Info("Can't sign cluster state for pod", "plugin", pl.Name(), "pod", klog.KObj(pod), "status", status)
-			return nil, nil
+			signable = false
 		}
-		for _, f := range fragments {
-			sig[f.Key] = f.Value
-		}
+	}
+	if !signable {
+		return nil, sig
 	}
 	b, err := json.Marshal(sig)
 	if err != nil {
 		logger.Error(err, "Marshalling cluster-state signature", "pod", klog.KObj(pod))
-		return nil, nil
+		return nil, sig
 	}
 	return b, sig
 }
 
-// BatchStartValidator is implemented by cluster-state sign plugins whose PreScore state depends
-// on the cluster state they sign. A batch is keyed by the fragments signed after its first pod was
-// scored; the cluster may have changed between that pod's PreScore and the signing, so such a
-// plugin must check that its PreScore state was built for exactly the fragments signed, not read
-// the cluster again.
-//
-// The framework only validates with plugins enabled at both PreScore and Score; with any other
-// configuration there is no PreScore state to check. Such a profile still signs the plugin's
-// cluster state, so the plugin can still refuse to sign pods.
-//
-// The interface is internal to kube-scheduler and only used by opportunistic batching.
-type BatchStartValidator interface {
-	fwk.ClusterStateSignPlugin
-	// ValidateBatchStart is called when pod is about to start a batch, with its CycleState after
-	// PreScore and Score and the cluster-state fragments the batch is keyed by. A non-success
-	// status refuses the batch; its message says why.
-	ValidateBatchStart(ctx context.Context, state fwk.CycleState, pod *v1.Pod, signed ClusterStateFragments) *fwk.Status
+const clusterStateMemoKey fwk.StateKey = "kube-scheduler/ClusterStateSignature"
+
+// clusterStateMemo signs a pod's cluster state at most once per scheduling attempt, the first
+// time a step needs it. Opportunistic batching keys a batch by the cluster-state signature, and
+// plugins such as PodTopologySpread build their PreFilter and PreScore state from the same
+// cluster facts; reading them once keeps both consistent within the attempt, even if the
+// cluster changes in between.
+type clusterStateMemo struct {
+	once      sync.Once
+	sign      func(ctx context.Context) (fwk.PodSignature, ClusterStateFragments)
+	signature fwk.PodSignature
+	fragments ClusterStateFragments
 }
 
-// ValidateBatchStart reports whether all plugins let pod start a batch keyed by signed.
-func ValidateBatchStart(ctx context.Context, plugins []BatchStartValidator, state fwk.CycleState, pod *v1.Pod, signed ClusterStateFragments) bool {
-	if len(plugins) == 0 {
-		return true
+// Clone returns the memo itself, so that clones of the attempt's CycleState, such as the one
+// a batch rescores with, share the attempt's cluster state.
+func (m *clusterStateMemo) Clone() fwk.StateData {
+	return m
+}
+
+func (m *clusterStateMemo) resolve(ctx context.Context) {
+	m.once.Do(func() {
+		m.signature, m.fragments = m.sign(ctx)
+		m.sign = nil
+	})
+}
+
+// InstallClusterStateMemo makes the pod's cluster state, as sign returns it, read at most once
+// for the scheduling attempt that state belongs to. sign isn't called until a step needs the
+// cluster state.
+func InstallClusterStateMemo(state fwk.CycleState, sign func(ctx context.Context) (fwk.PodSignature, ClusterStateFragments)) {
+	state.Write(clusterStateMemoKey, &clusterStateMemo{sign: sign})
+}
+
+func readClusterStateMemo(state fwk.CycleState) *clusterStateMemo {
+	if state == nil {
+		return nil
 	}
-	logger := klog.FromContext(ctx)
-	if pod == nil || state == nil {
-		logger.V(4).Info("Batch start validation needs the pod and its cycle state")
-		return false
+	data, err := state.Read(clusterStateMemoKey)
+	if err != nil {
+		return nil
 	}
-	for _, pl := range plugins {
-		if status := pl.ValidateBatchStart(ctx, state, pod, signed); !status.IsSuccess() {
-			if status.Code() == fwk.Error {
-				logger.Error(status.AsError(), "ValidateBatchStart failed for plugin", "plugin", pl.Name(), "pod", klog.KObj(pod))
-			}
-			logger.V(4).Info("Pod can't start a batch", "pod", klog.KObj(pod), "plugin", pl.Name(), "status", status)
-			return false
-		}
+	m, _ := data.(*clusterStateMemo)
+	return m
+}
+
+// ResolveClusterState returns the attempt's cluster-state signature and fragments, signing them
+// on first use. ok is false if no memo is installed in state.
+func ResolveClusterState(ctx context.Context, state fwk.CycleState) (signature fwk.PodSignature, fragments ClusterStateFragments, ok bool) {
+	m := readClusterStateMemo(state)
+	if m == nil {
+		return nil, nil, false
 	}
-	return true
+	m.resolve(ctx)
+	return m.signature, m.fragments, true
+}
+
+// ResolveClusterStateFragment returns the attempt's cluster-state fragment for key, signing the
+// cluster state on first use. The fragment is returned even if the pod can't be signed. ok is
+// false if no memo is installed in state or no plugin returned the key.
+func ResolveClusterStateFragment(ctx context.Context, state fwk.CycleState, key string) (value any, ok bool) {
+	_, fragments, installed := ResolveClusterState(ctx, state)
+	if !installed {
+		return nil, false
+	}
+	value, ok = fragments[key]
+	return value, ok
 }

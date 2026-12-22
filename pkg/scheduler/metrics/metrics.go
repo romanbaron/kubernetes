@@ -442,7 +442,7 @@ func InitMetrics() {
 		&metrics.CounterOpts{
 			Subsystem:      SchedulerSubsystem,
 			Name:           "store_schedule_results_total",
-			Help:           "Counts of the outcomes of storing scheduling results for batching, by scheduler profile. 'stored' means the pod seeded a batch, 'pod_not_batchable' means the pod has no signature, 'empty_list' means no other feasible nodes were left to cache, and 'batch_refused' means the pod's cluster state couldn't be signed or a plugin refused to let the pod start a batch. Pods that used the hinted node store nothing.",
+			Help:           "Counts of the outcomes of storing scheduling results for batching, by scheduler profile. 'stored' means the pod seeded a batch, 'pod_not_batchable' means the pod has no signature, 'empty_list' means no other feasible nodes were left to cache, and 'batch_refused' means the pod's cluster state couldn't be signed or the batch's PreScore state couldn't be seeded from the pod. Pods that used the hinted node store nothing.",
 			StabilityLevel: metrics.ALPHA,
 		}, []string{"profile", "result"})
 	BatchRescoreAttempts = metrics.NewCounterVec(
