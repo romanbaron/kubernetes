@@ -45,11 +45,11 @@ type batchHandle interface {
 	RunPreScorePlugins(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) *fwk.Status
 	RunPreScorePluginsExcept(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo, except sets.Set[string]) *fwk.Status
 	runRawScorePluginsWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, nodeInfo fwk.NodeInfo) ([]fwk.PluginScore, *fwk.Status)
-	normalizeScoresWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, scores []fwk.NodePluginScores) *fwk.Status
+	normalizeScoresWithStates(ctx context.Context, states scoreStates, pod *v1.Pod, scores []fwk.NodePluginScores, scratch *fwk.NodeScoreList) *fwk.Status
 	HasClusterStateSignPlugins() bool
 	PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider
 	RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status
-	NormalizePluginScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, scores []fwk.NodePluginScores) *fwk.Status
+	normalizeCachedScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores, scratch *fwk.NodeScoreList) *fwk.Status
 }
 
 // OpportunisticBatching caches results from filtering and scoring when possible to optimize
@@ -64,6 +64,10 @@ type OpportunisticBatch struct {
 	// ranksInvalidated tells that a plugin reported changed node ranks since the last hint.
 	// Unlike the rest of the batch it is atomic, because plugins may report from binding cycles.
 	ranksInvalidated atomic.Bool
+
+	// normalizeScratch is reused by every normalization of the cached nodes, which would otherwise
+	// allocate a list per plugin over all of them for each pod.
+	normalizeScratch fwk.NodeScoreList
 
 	// Used primarily for tests, count the total pods we
 	// have successfully batched.
@@ -84,9 +88,11 @@ type batchState struct {
 	// popping a hint without calling StoreScheduleResults, the next GetNodeHint
 	// flushes the batch instead of skipping the popped candidate.
 	hintPending bool
-	// cycleState is a clone of the first pod's CycleState after its PreScore and Score. Only the
-	// plugins in extensions read it, and their AddPod keeps their PreScore state in it up to date
-	// with the batch's placements. It is nil if there are no extensions.
+	// cycleState is a clone of the first pod's CycleState after its PreScore and Score. The
+	// plugins in extensions score with it, and their AddPod keeps their PreScore state in it up to
+	// date with the batch's placements. The other plugins' state in it stays the first pod's, which
+	// their NormalizeScore reads when the cached scores are normalized again without PreScore. It
+	// is nil if StoreScheduleResults got no state.
 	cycleState fwk.CycleState
 	// extensions are the PreScoreExtensions of the plugins that PreScore didn't skip for the first
 	// pod.
@@ -423,7 +429,7 @@ func (b *OpportunisticBatch) refreshHintCandidates(ctx context.Context, pod *v1.
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushFilterError, status.AsError())
 		return false
 	}
-	return b.rescoreCachedNodes(ctx, pod, cycleCount)
+	return b.rescoreCachedNodes(ctx, pod, state, cycleCount)
 }
 
 func nodeHasPod(nodeInfo fwk.NodeInfo, uid types.UID) bool {
@@ -435,10 +441,16 @@ func nodeHasPod(nodeInfo fwk.NodeInfo, uid types.UID) bool {
 	return false
 }
 
-// initPreScoreExtensions sets up the batch's PreScoreExtensions from the first pod's state, which
-// StoreScheduleResults gets right after the pod's PreScore and Score. It returns false if there
-// are PreScoreExtensions but no state to seed them from.
+// initPreScoreExtensions keeps the first pod's state, which StoreScheduleResults gets right after
+// the pod's PreScore and Score, and sets up the batch's PreScoreExtensions from it. It returns
+// false if there are PreScoreExtensions but no state to seed them from.
 func (b *OpportunisticBatch) initPreScoreExtensions(state fwk.CycleState) bool {
+	if state != nil {
+		b.state.cycleState = state.Clone()
+		// The clone outlives the first pod's attempt, so it must not keep that attempt's cluster
+		// state.
+		framework.DropClusterStateMemo(b.state.cycleState)
+	}
 	plugins := b.handle.PreScoreExtensionPlugins()
 	if len(plugins) == 0 {
 		return true
@@ -462,10 +474,6 @@ func (b *OpportunisticBatch) initPreScoreExtensions(state fwk.CycleState) bool {
 		b.state.extensions = append(b.state.extensions, namedPreScoreExtensions{name: pl.Name(), ext: ext})
 	}
 	if len(b.state.extensions) > 0 {
-		b.state.cycleState = state.Clone()
-		// The clone outlives the first pod's attempt, so it must not keep that attempt's cluster
-		// state.
-		framework.DropClusterStateMemo(b.state.cycleState)
 		b.state.needsRescore = sets.New[string]()
 	}
 	return true
@@ -499,37 +507,57 @@ func (b *OpportunisticBatch) addPod(ctx context.Context, pod *v1.Pod, nodeName s
 	return "", nil
 }
 
-// rescoreCachedNodes re-runs Score on every cached node for the PreScoreExtensions plugins whose
-// placements changed the other nodes' raw scores, using the batch's CycleState, and re-normalizes
-// the column of every PreScoreExtensions plugin: the cached scores were normalized together with
-// the node just dropped from the candidates. The other plugins' cached scores are kept, as they
-// are without PreScoreExtensions.
-func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, cycleCount int64) bool {
-	if !b.hasPreScoreExtensions() {
-		return true
-	}
+// rescoreCachedNodes updates the cached candidates once the last chosen node has left them. The
+// PreScoreExtensions plugins whose placements changed the other nodes' raw scores score every
+// cached node again with the batch's CycleState. Every plugin's column is then normalized again
+// over the remaining nodes, without running Score: they were normalized together with the node
+// that left, which skews max-based normalizers. The tie-breakers are drawn again too.
+func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, state fwk.CycleState, cycleCount int64) bool {
 	logger := klog.FromContext(ctx)
 	ranks := b.state.sortedNodes.UnorderedRanks()
-	nodeInfos, scores, ok := b.resolveCachedCandidates()
-	if !ok {
-		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNodeMissing)
-		return false
-	}
-	for _, e := range b.state.extensions {
-		if b.state.needsRescore.Has(e.name) {
+	var scores []fwk.NodePluginScores
+	if b.state.needsRescore.Len() > 0 {
+		var nodeInfos []fwk.NodeInfo
+		var ok bool
+		nodeInfos, scores, ok = b.resolveCachedCandidates()
+		if !ok {
+			b.logUnusableState(logger, cycleCount, metrics.BatchFlushNodeMissing)
+			return false
+		}
+		for _, e := range b.state.extensions {
+			if !b.state.needsRescore.Has(e.name) {
+				continue
+			}
 			if status := b.handle.RescorePluginRawScores(ctx, b.state.cycleState, pod, e.name, nodeInfos, scores); !status.IsSuccess() {
 				b.logUnusableState(logger, cycleCount, metrics.BatchFlushRescoreError, status.AsError())
 				return false
 			}
 		}
-		if status := b.handle.NormalizePluginScores(ctx, b.state.cycleState, pod, e.name, scores); !status.IsSuccess() {
-			b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
-			return false
-		}
+		b.state.needsRescore.Clear()
+	} else {
+		// The cached scores are updated in place, which is fine: a failure drops the batch.
+		scores = b.state.sortedNodes.UnorderedList()
 	}
-	b.state.needsRescore.Clear()
+	normalizeState := b.state.cycleState
+	if normalizeState == nil {
+		normalizeState = state
+	}
+	if status := b.handle.normalizeCachedScores(ctx, normalizeState, pod, scores, &b.normalizeScratch); !status.IsSuccess() {
+		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
+		return false
+	}
+	redrawTieBreakers(scores)
 	b.state.sortedNodes = framework.NewSortedRankedNodes(scores, ranks)
 	return true
+}
+
+// redrawTieBreakers draws a new Randomizer for every candidate. Keeping the old draws while the
+// highest one is popped again and again would ratchet the cached maximum down toward 0 and bias
+// ties toward nodes with fresh draws, like a rescored node.
+func redrawTieBreakers(scores []fwk.NodePluginScores) {
+	for i := range scores {
+		scores[i].Randomizer = rand.Int()
+	}
 }
 
 // rescoreHintedNode re-runs Score() for the last chosen node. It adds the node back into the candidate
@@ -579,7 +607,7 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 				// intermediate ranks. Leaving sortedNodes intact preserves the cached prefix
 				// and falls back to a full search once it drains. The cached nodes' PreScore
 				// extension scores still need the previous pod counted.
-				return b.rescoreCachedNodes(ctx, pod, cycleCount)
+				return b.rescoreCachedNodes(ctx, pod, state, cycleCount)
 			}
 		}
 	}
@@ -630,7 +658,7 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 		}
 	}
 
-	if status := b.handle.normalizeScoresWithStates(ctx, states, pod, filteredScores); !status.IsSuccess() {
+	if status := b.handle.normalizeScoresWithStates(ctx, states, pod, filteredScores, &b.normalizeScratch); !status.IsSuccess() {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
 		return false
 	}
@@ -639,13 +667,7 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 		b.state.needsRescore.Clear()
 	}
 
-	// Re-randomize all candidates, not just the rescored node: keeping old
-	// Randomizer values while repeatedly popping the max and inserting a fresh
-	// draw ratchets the cached maximum down toward 0 and biases ties toward
-	// the last chosen node.
-	for i := range filteredScores {
-		filteredScores[i].Randomizer = rand.Int()
-	}
+	redrawTieBreakers(filteredScores)
 
 	b.state.sortedNodes = framework.NewSortedRankedNodes(filteredScores, ranks)
 	return true

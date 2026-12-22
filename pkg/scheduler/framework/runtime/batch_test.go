@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -197,10 +198,12 @@ func (t *testSortedScoredNodes) Ranked() bool {
 	return t.IsRanked
 }
 
+// UnorderedList scores the nodes in the order Pop returns them, so that a list rebuilt from it
+// keeps that order.
 func (t *testSortedScoredNodes) UnorderedList() []fwk.NodePluginScores {
 	result := make([]fwk.NodePluginScores, len(t.Nodes))
 	for i, name := range t.Nodes {
-		result[i] = fwk.NodePluginScores{Name: name}
+		result[i] = fwk.NodePluginScores{Name: name, TotalScore: int64(len(t.Nodes) - i)}
 	}
 	return result
 }
@@ -215,6 +218,15 @@ func (t *testSortedScoredNodes) UnorderedRanks() []int {
 		ranks[i] = i
 	}
 	return ranks
+}
+
+func cachedNodeNames(nodes framework.SortedScoredNodes) []string {
+	var names []string
+	for _, n := range nodes.UnorderedList() {
+		names = append(names, n.Name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 func newTestNodes(n []string) *testSortedScoredNodes {
@@ -619,7 +631,8 @@ func TestBatchBasic(t *testing.T) {
 				if !bytes.Equal(batch.state.signature, []byte(tt.expectedState.signature)) {
 					t.Fatalf("Got state signature '%s' expected '%s' for test '%s'", batch.state.signature, tt.expectedState.signature, tt.name)
 				}
-				nodesDiff := cmp.Diff(tt.expectedState.sortedNodes, batch.state.sortedNodes)
+				// The list may have been rebuilt, which keeps the nodes but not the list type.
+				nodesDiff := cmp.Diff(cachedNodeNames(tt.expectedState.sortedNodes), cachedNodeNames(batch.state.sortedNodes))
 				if nodesDiff != "" {
 					t.Fatalf("Diff between sortedNodes (-want,+got):\n%s", nodesDiff)
 				}
@@ -1590,7 +1603,10 @@ func TestBatchRescoreRanked(t *testing.T) {
 			} else {
 				seedNodes = framework.NewSortedScoredNodes(cachedScores)
 			}
-			batch.StoreScheduleResults(ctx, &v1.Pod{}, framework.NewCycleState(), sig, "", "n2", seedNodes, 1)
+			// The first pod's PreScore saw every node.
+			firstState := framework.NewCycleState()
+			firstState.Write(preScoreStateKey, preScoreSeenNodes{"n1": {}, "n2": {}, "n3": {}})
+			batch.StoreScheduleResults(ctx, &v1.Pod{}, firstState, sig, "", "n2", seedNodes, 1)
 
 			var nodes nodeInfoLister
 			for _, name := range []string{"n1", "n2", "n3"} {
