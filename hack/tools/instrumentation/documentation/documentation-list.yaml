@@ -6610,11 +6610,12 @@
     is missing or differs from the batch's, 'expired' means the state is older than
     the maximum batch age, 'node_missing' means a node needed to reuse the state is
     no longer in the snapshot, 'rank_invalidated' means the ranks that order the nodes
-    of the state no longer hold, 'check_failed' means the pod failed a batch compatibility
-    check, 'previous_pod_missing' means the previous batch pod is not on its chosen
-    node while the batch updates PreScore state incrementally, and 'filter_error',
-    'rank_error', 'prescore_error', 'rescore_error' and 'normalize_error' mean that
-    phase failed while rescoring.
+    of the state no longer hold, 'cluster_state_mismatch' means the pod's cluster-state
+    signature is missing or differs from the batch's, 'previous_pod_missing' means
+    the previous batch pod is not on its chosen node while the batch updates PreScore
+    state incrementally, 'add_pod_error' means a plugin failed to count a batch pod's
+    placement in the batch's PreScore state, and 'filter_error', 'rank_error', 'prescore_error',
+    'rescore_error' and 'normalize_error' mean that phase failed while rescoring.
   type: Counter
   stabilityLevel: ALPHA
   labels:
@@ -7215,8 +7216,9 @@
   help: Counts of the outcomes of storing scheduling results for batching, by scheduler
     profile. 'stored' means the pod seeded a batch, 'pod_not_batchable' means the
     pod has no signature, 'empty_list' means no other feasible nodes were left to
-    cache, and 'batch_refused' means a batch compatibility check refused to let the
-    pod start a batch. Pods that used the hinted node store nothing.
+    cache, and 'batch_refused' means the pod's cluster state couldn't be signed or
+    the batch's PreScore state couldn't be seeded from the pod. Pods that used the
+    hinted node store nothing.
   type: Counter
   stabilityLevel: ALPHA
   labels:
