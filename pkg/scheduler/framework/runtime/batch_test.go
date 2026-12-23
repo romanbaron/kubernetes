@@ -1523,6 +1523,15 @@ func TestBatchRescoreRanked(t *testing.T) {
 			wantRanked:    true,
 		},
 		{
+			name:          "rank behind every cached node reorders the cached nodes by their new ranks",
+			seedRanked:    true,
+			ranks:         map[string]int{"n1": 0, "n2": 2, "n3": 1},
+			n2Score:       100,
+			wantRankCalls: 1,
+			wantNodes:     []string{"n1", "n3"},
+			wantRanked:    true,
+		},
+		{
 			name:          "cached nodes get their current ranks",
 			seedRanked:    true,
 			ranks:         map[string]int{"n1": 0, "n2": 1, "n3": 2},

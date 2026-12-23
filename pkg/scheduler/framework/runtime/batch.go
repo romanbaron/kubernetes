@@ -430,7 +430,7 @@ func (b *OpportunisticBatch) refreshHintCandidates(ctx context.Context, pod *v1.
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushFilterError, status.AsError())
 		return false
 	}
-	return b.rescoreCachedNodes(ctx, pod, state, cycleCount)
+	return b.rescoreCachedNodes(ctx, pod, state, cycleCount, nil)
 }
 
 // scorePluginNames returns the names of the plugins that scored the nodes, which were all scored
@@ -523,10 +523,15 @@ func (b *OpportunisticBatch) addPod(ctx context.Context, pod *v1.Pod, nodeName s
 // cached node again with the batch's CycleState. The columns of those plugins and of every plugin
 // with NormalizeScore are then normalized again over the remaining nodes, without running Score:
 // they were normalized together with the node that left, which skews max-based normalizers. The
-// nodes are sorted again with new tie-breakers, unless no column changed.
-func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, state fwk.CycleState, cycleCount int64) bool {
+// nodes are sorted again with new tie-breakers, unless no column changed. ranks, if not nil, are
+// the cached nodes' new ranks in the order of sortedNodes.UnorderedList, and the nodes are sorted
+// again by them even if no column changed.
+func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, state fwk.CycleState, cycleCount int64, ranks []int) bool {
 	logger := klog.FromContext(ctx)
-	ranks := b.state.sortedNodes.UnorderedRanks()
+	newRanks := ranks != nil
+	if !newRanks {
+		ranks = b.state.sortedNodes.UnorderedRanks()
+	}
 	var scores []fwk.NodePluginScores
 	var rescored sets.Set[string]
 	if b.state.needsRescore.Len() > 0 {
@@ -561,11 +566,12 @@ func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
 		return false
 	}
-	if !changed {
+	if changed {
+		redrawTieBreakers(scores)
+	} else if !newRanks {
 		// No score depends on the other nodes, so the order without the dropped node holds.
 		return true
 	}
-	redrawTieBreakers(scores)
 	b.state.sortedNodes = framework.NewSortedRankedNodes(scores, ranks)
 	return true
 }
@@ -623,10 +629,10 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 				// Cached ranked batches may hold only a prefix of feasible ranks (e.g. due
 				// to numNodesToFind), so reinserting a demoted node worse than
 				// all remaining cached candidates could schedule it ahead of uncached
-				// intermediate ranks. Leaving sortedNodes intact preserves the cached prefix
-				// and falls back to a full search once it drains. The cached nodes' PreScore
-				// extension scores still need the previous pod counted.
-				return b.rescoreCachedNodes(ctx, pod, state, cycleCount)
+				// intermediate ranks. Leaving the node out preserves the cached prefix and
+				// falls back to a full search once it drains. The cached nodes still need
+				// the previous pod counted and the ranks they were just given.
+				return b.rescoreCachedNodes(ctx, pod, state, cycleCount, ranks[:len(ranks)-1])
 			}
 		}
 	}
