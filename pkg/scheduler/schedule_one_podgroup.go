@@ -656,6 +656,9 @@ func (sched *Scheduler) submitPodGroupResult(ctx context.Context, schedFwk frame
 				// Schedule result is applied for pod and its binding cycle executes.
 				assumedPodInfo, status := sched.prepareForBindingCycle(ctx, podCtx.state, schedFwk, pInfo, podCtx.podsToActivate, podResult.scheduleResult)
 				if !status.IsSuccess() {
+					// The batch counted this pod's placement. A later pod of the group that is
+					// assumed would hide that the count is wrong, so drop the batch.
+					schedFwk.FlushBatch()
 					// In such unlikely situation just reject this pod.
 					sched.FailureHandler(ctx, schedFwk, pInfo, status, clearNominatedNode, podSchedulingStart)
 					unschedulablePods++

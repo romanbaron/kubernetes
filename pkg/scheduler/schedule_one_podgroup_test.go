@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -3810,6 +3811,9 @@ type podGroupStateTrackerPlugin struct {
 	podToTrack       string
 	failReserveOnPod string
 	failBind         bool
+	// rejectPermitOnPod is rejected by Permit once its pod group cycle is over, when its binding
+	// cycle is prepared.
+	rejectPermitOnPod string
 
 	mu                  sync.Mutex
 	syncReserveCount    int
@@ -3858,6 +3862,9 @@ func (u *podGroupStateTrackerPlugin) Permit(ctx context.Context, state fwk.Cycle
 			}
 			u.asyncPermitCount++
 		}
+	}
+	if u.rejectPermitOnPod != "" && p.Name == u.rejectPermitOnPod && state.GetPodGroupCycleState() == nil {
+		return fwk.NewStatus(fwk.Unschedulable, fmt.Sprintf("simulated permit rejection for %s", p.Name)), 0
 	}
 	return nil, 0
 }
@@ -4064,6 +4071,119 @@ func TestScheduleOnePodGroup_PodGroupStateAvailability(t *testing.T) {
 				t.Errorf("Unexpected error from Unreserve: %v", unreserveError)
 			}
 		})
+	}
+}
+
+// flushRecordingFramework records FlushBatch calls in the order of the scheduler's events.
+type flushRecordingFramework struct {
+	framework.Framework
+	record func(event string)
+}
+
+func (f *flushRecordingFramework) FlushBatch() {
+	f.record("flush")
+	f.Framework.FlushBatch()
+}
+
+// TestSubmitPodGroupResult_FlushesBatchWhenBindingCycleCannotStart checks that the batch is
+// flushed when the binding cycle of a pod of a scheduled pod group can't start. The batch counted
+// its placement, and a later pod of the group that is assumed would make the next pod trust that
+// count.
+func TestSubmitPodGroupResult_FlushesBatchWhenBindingCycleCannotStart(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.GenericWorkload, true)
+	logger, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	p1 := st.MakePod().Name("p1").Namespace("default").UID("p1").PodGroupName("pg").SchedulerName("test-scheduler").Obj()
+	p2 := st.MakePod().Name("p2").Namespace("default").UID("p2").PodGroupName("pg").SchedulerName("test-scheduler").Obj()
+	qInfo1 := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: p1}}
+	qInfo2 := &framework.QueuedPodInfo{PodInfo: &framework.PodInfo{Pod: p2}}
+	testPodGroup := st.MakePodGroup().Name("pg").Namespace("default").MinCount(1).Obj()
+	podGroupInfo := tf.NewQueuedPodGroupInfo(tf.NewLeafPodGroupInfo(testPodGroup), qInfo1, qInfo2)
+
+	trackerPlugin := &podGroupStateTrackerPlugin{name: "podgroup-state-tracker", rejectPermitOnPod: "p1"}
+	registry := frameworkruntime.Registry{
+		queuesort.Name: queuesort.New,
+		trackerPlugin.Name(): func(_ context.Context, _ runtime.Object, _ fwk.Handle) (fwk.Plugin, error) {
+			return trackerPlugin, nil
+		},
+	}
+	profileCfg := config.KubeSchedulerProfile{
+		SchedulerName: "test-scheduler",
+		Plugins: &config.Plugins{
+			QueueSort: config.PluginSet{Enabled: []config.Plugin{{Name: queuesort.Name}}},
+			Reserve:   config.PluginSet{Enabled: []config.Plugin{{Name: trackerPlugin.Name()}}},
+			Permit:    config.PluginSet{Enabled: []config.Plugin{{Name: trackerPlugin.Name()}}},
+			Bind:      config.PluginSet{Enabled: []config.Plugin{{Name: trackerPlugin.Name()}}},
+		},
+	}
+
+	snapshot := internalcache.NewEmptySnapshot()
+	client := clientsetfake.NewClientset(testPodGroup)
+	informerFactory := informers.NewSharedInformerFactory(client, 0)
+	informerFactory.StartWithContext(ctx)
+	informerFactory.WaitForCacheSyncWithContext(ctx)
+	cache := internalcache.New(ctx, nil, true, false /* CompositePodGroup */)
+	cache.AddGenericPodGroup(fwk.NewGenericPodGroup(testPodGroup))
+	queue := internalqueue.NewTestQueue(ctx, nil)
+	schedFwk, err := frameworkruntime.NewFramework(ctx, registry, &profileCfg,
+		frameworkruntime.WithClientSet(client),
+		frameworkruntime.WithInformerFactory(informerFactory),
+		frameworkruntime.WithEventRecorder(events.NewFakeRecorder(100)),
+		frameworkruntime.WithSnapshotSharedLister(snapshot),
+		frameworkruntime.WithPodGroupManager(cache),
+		frameworkruntime.WithPodActivator(queue),
+		frameworkruntime.WithPodNominator(queue),
+		frameworkruntime.WithWaitingPods(frameworkruntime.NewWaitingPodsMap()),
+		frameworkruntime.WithPodsInPreBind(frameworkruntime.NewPodsInPreBindMap()),
+	)
+	if err != nil {
+		t.Fatalf("Failed to create new framework: %v", err)
+	}
+
+	var (
+		mu     sync.Mutex
+		events []string
+	)
+	record := func(event string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, event)
+	}
+	sched := &Scheduler{
+		Profiles:         profile.Map{"test-scheduler": &flushRecordingFramework{Framework: schedFwk, record: record}},
+		SchedulingQueue:  queue,
+		Cache:            cache,
+		nodeInfoSnapshot: snapshot,
+		client:           client,
+		FailureHandler: func(_ context.Context, _ framework.Framework, p *framework.QueuedPodInfo, _ *fwk.Status, _ *fwk.NominatingInfo, _ time.Time) {
+			record("failed " + p.Pod.Name)
+		},
+	}
+	if err := sched.initAlgorithm(); err != nil {
+		t.Fatalf("Failed to initialize scheduling algorithm: %v", err)
+	}
+	sched.SchedulePod = func(context.Context, framework.Framework, fwk.CycleState, *framework.QueuedPodInfo) (ScheduleResult, error) {
+		return ScheduleResult{SuggestedHost: "node1"}, nil
+	}
+	if err := sched.Cache.UpdateSnapshot(logger, sched.nodeInfoSnapshot); err != nil {
+		t.Fatalf("Failed to update snapshot: %v", err)
+	}
+
+	sched.scheduleOnePodGroup(ctx, podGroupInfo)
+
+	mu.Lock()
+	defer mu.Unlock()
+	failed := slices.Index(events, "failed p1")
+	if failed < 0 {
+		t.Fatalf("p1 was not rejected, events: %v", events)
+	}
+	if failed == 0 || events[failed-1] != "flush" {
+		t.Errorf("the batch was not flushed when p1 was rejected by Permit, events: %v", events)
+	}
+	if slices.Contains(events, "failed p2") {
+		t.Errorf("p2 was rejected, events: %v", events)
 	}
 }
 
