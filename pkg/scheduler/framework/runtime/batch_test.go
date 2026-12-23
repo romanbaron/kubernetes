@@ -1594,8 +1594,8 @@ func TestBatchRescoreRanked(t *testing.T) {
 			pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: types.UID(nonBlockingPodID("1"))}}
 			batch.GetNodeHint(ctx, pod1, sig, newPGState(), 1)
 			cachedScores := []fwk.NodePluginScores{
-				{Name: "n1", TotalScore: n1CachedScore, RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: n1CachedScore}}},
-				{Name: "n3", TotalScore: n3CachedScore, RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: n3CachedScore}}},
+				{Name: "n1", TotalScore: n1CachedScore, RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: n1CachedScore}}, Scores: []fwk.PluginScore{{Name: "configurableScore", Score: n1CachedScore}}},
+				{Name: "n3", TotalScore: n3CachedScore, RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: n3CachedScore}}, Scores: []fwk.PluginScore{{Name: "configurableScore", Score: n3CachedScore}}},
 			}
 			var seedNodes framework.SortedScoredNodes
 			if tt.seedRanked {

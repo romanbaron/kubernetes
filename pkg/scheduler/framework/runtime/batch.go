@@ -49,7 +49,7 @@ type batchHandle interface {
 	HasClusterStateSignPlugins() bool
 	PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider
 	RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status
-	normalizeCachedScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores, scratch *fwk.NodeScoreList) *fwk.Status
+	normalizeCachedScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores, rescored sets.Set[string], scratch *fwk.NodeScoreList) (bool, *fwk.Status)
 }
 
 // OpportunisticBatching caches results from filtering and scoring when possible to optimize
@@ -509,13 +509,15 @@ func (b *OpportunisticBatch) addPod(ctx context.Context, pod *v1.Pod, nodeName s
 
 // rescoreCachedNodes updates the cached candidates once the last chosen node has left them. The
 // PreScoreExtensions plugins whose placements changed the other nodes' raw scores score every
-// cached node again with the batch's CycleState. Every plugin's column is then normalized again
-// over the remaining nodes, without running Score: they were normalized together with the node
-// that left, which skews max-based normalizers. The tie-breakers are drawn again too.
+// cached node again with the batch's CycleState. The columns of those plugins and of every plugin
+// with NormalizeScore are then normalized again over the remaining nodes, without running Score:
+// they were normalized together with the node that left, which skews max-based normalizers. The
+// nodes are sorted again with new tie-breakers, unless no column changed.
 func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod, state fwk.CycleState, cycleCount int64) bool {
 	logger := klog.FromContext(ctx)
 	ranks := b.state.sortedNodes.UnorderedRanks()
 	var scores []fwk.NodePluginScores
+	var rescored sets.Set[string]
 	if b.state.needsRescore.Len() > 0 {
 		var nodeInfos []fwk.NodeInfo
 		var ok bool
@@ -533,6 +535,7 @@ func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod
 				return false
 			}
 		}
+		rescored = b.state.needsRescore.Clone()
 		b.state.needsRescore.Clear()
 	} else {
 		// The cached scores are updated in place, which is fine: a failure drops the batch.
@@ -542,9 +545,14 @@ func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod
 	if normalizeState == nil {
 		normalizeState = state
 	}
-	if status := b.handle.normalizeCachedScores(ctx, normalizeState, pod, scores, &b.normalizeScratch); !status.IsSuccess() {
+	changed, status := b.handle.normalizeCachedScores(ctx, normalizeState, pod, scores, rescored, &b.normalizeScratch)
+	if !status.IsSuccess() {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
 		return false
+	}
+	if !changed {
+		// No score depends on the other nodes, so the order without the dropped node holds.
+		return true
 	}
 	redrawTieBreakers(scores)
 	b.state.sortedNodes = framework.NewSortedRankedNodes(scores, ranks)

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -75,8 +76,21 @@ func (pl *maxNormalizedScorePlugin) NormalizeScore(_ context.Context, _ fwk.Cycl
 	return nil
 }
 
+// rawScorePlugin is a score plugin without NormalizeScore, like NodeResourcesFit: its scores of a
+// node don't depend on the other nodes.
+type rawScorePlugin struct {
+	*maxNormalizedScorePlugin
+}
+
+func (pl rawScorePlugin) ScoreExtensions() fwk.ScoreExtensions { return nil }
+
+type namedScorePlugin interface {
+	fwk.PreScorePlugin
+	fwk.ScorePlugin
+}
+
 // newScoreBatchTestFramework registers scorePlugins and, if not nil, ext, all with weight 1.
-func newScoreBatchTestFramework(ctx context.Context, ext *extScorePlugin, scorePlugins ...*maxNormalizedScorePlugin) (*frameworkImpl, *sharedLister, error) {
+func newScoreBatchTestFramework(ctx context.Context, ext *extScorePlugin, scorePlugins ...namedScorePlugin) (*frameworkImpl, *sharedLister, error) {
 	r := Registry{
 		"batchTest":     newBatchTestPlugin,
 		queueSortPlugin: newQueueSortPlugin,
@@ -88,9 +102,9 @@ func newScoreBatchTestFramework(ctx context.Context, ext *extScorePlugin, scoreP
 	// batchTest lets blockingPod block its node for later pods.
 	plugins.Filter.Enabled = []config.Plugin{{Name: "batchTest"}}
 	for _, pl := range scorePlugins {
-		r[pl.name] = func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) { return pl, nil }
-		plugins.PreScore.Enabled = append(plugins.PreScore.Enabled, config.Plugin{Name: pl.name})
-		plugins.Score.Enabled = append(plugins.Score.Enabled, config.Plugin{Name: pl.name, Weight: 1})
+		r[pl.Name()] = func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) { return pl, nil }
+		plugins.PreScore.Enabled = append(plugins.PreScore.Enabled, config.Plugin{Name: pl.Name()})
+		plugins.Score.Enabled = append(plugins.Score.Enabled, config.Plugin{Name: pl.Name(), Weight: 1})
 	}
 	if ext != nil {
 		r[extScoreName] = func(context.Context, runtime.Object, fwk.Handle) (fwk.Plugin, error) { return ext, nil }
@@ -194,6 +208,104 @@ func TestBatchDroppedNodeRenormalizesCachedScores(t *testing.T) {
 	}
 }
 
+// TestBatchDroppedNodeSkipsColumnsWithoutNormalizeScore checks that only the columns of plugins
+// with NormalizeScore are normalized again when the last chosen node drops out, and that they
+// can still reorder the nodes.
+func TestBatchDroppedNodeSkipsColumnsWithoutNormalizeScore(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	// With n0, n2 leads (20+45 against 40+0). Without n0, a scales up and n1 leads (100+0
+	// against 50+45).
+	a := &maxNormalizedScorePlugin{name: "a", scoreByNode: map[string]int64{"n0": 100, "n1": 40, "n2": 20}}
+	r := rawScorePlugin{&maxNormalizedScorePlugin{name: "r", scoreByNode: map[string]int64{"n0": 0, "n1": 0, "n2": 45}}}
+	f, lister, err := newScoreBatchTestFramework(ctx, nil, a, r)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	pod1 := blockingPod("pod1")
+	nodes := []fwk.NodeInfo{testNodeInfo("n0"), testNodeInfo("n1"), testNodeInfo("n2")}
+	lister.nodes = nodes
+	state, others := scoreFirstPod(ctx, t, f, pod1, nodes, "n0")
+	// Mark r's weighted score on n2 with a value that only an untouched column keeps.
+	cached := others.UnorderedList()
+	for i := range cached {
+		if cached[i].Name != "n2" {
+			continue
+		}
+		for j := range cached[i].Scores {
+			if cached[i].Scores[j].Name == "r" {
+				cached[i].Scores[j].Score--
+				cached[i].TotalScore--
+			}
+		}
+	}
+	batch := newOpportunisticBatch(f, false, time.Minute)
+	sig := fwk.PodSignature("sig")
+	batch.StoreScheduleResults(ctx, pod1, state, sig, "", "n0", framework.NewSortedScoredNodes(cached), 1)
+	scoreCalls := a.scoreCalls.Load() + r.scoreCalls.Load()
+
+	lister.nodes = nodeInfoLister{testNodeInfo("n0", pod1), testNodeInfo("n1"), testNodeInfo("n2")}
+	if hint := batch.GetNodeHint(ctx, blockingPod("pod2"), sig, framework.NewCycleState(), 2); hint != "n1" {
+		t.Errorf("hint: got %q, want n1", hint)
+	}
+	if got := a.scoreCalls.Load() + r.scoreCalls.Load() - scoreCalls; got != 0 {
+		t.Errorf("Score ran %d times on the cached nodes, want 0", got)
+	}
+	if batch.state == nil || batch.state.sortedNodes.Len() != 1 {
+		t.Fatal("expected n2 to be left in the batch")
+	}
+	got := batch.state.sortedNodes.UnorderedList()[0]
+	want := fwk.NodePluginScores{
+		Name:      "n2",
+		RawScores: []fwk.PluginScore{{Name: "a", Score: 20}, {Name: "r", Score: 45}},
+		Scores:    []fwk.PluginScore{{Name: "a", Score: 50}, {Name: "r", Score: 44}},
+		// 50 from a's new column plus r's untouched 44.
+		TotalScore: 94,
+	}
+	if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(fwk.NodePluginScores{}, "Randomizer")); diff != "" {
+		t.Errorf("n2's scores (-want,+got):\n%s", diff)
+	}
+}
+
+// TestBatchDroppedNodeWithoutNormalizeScoreKeepsOrder checks that the cached nodes are not sorted
+// again when no column can change after the last chosen node drops out.
+func TestBatchDroppedNodeWithoutNormalizeScoreKeepsOrder(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	r := rawScorePlugin{&maxNormalizedScorePlugin{name: "r", scoreByNode: map[string]int64{"n0": 90, "n1": 50, "n2": 50, "n3": 10}}}
+	f, lister, err := newScoreBatchTestFramework(ctx, nil, r)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	pod1 := blockingPod("pod1")
+	nodes := []fwk.NodeInfo{testNodeInfo("n0"), testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+	lister.nodes = nodes
+	state, others := scoreFirstPod(ctx, t, f, pod1, nodes, "n0")
+	randomizers := map[string]int{}
+	for _, s := range others.UnorderedList() {
+		randomizers[s.Name] = s.Randomizer
+	}
+	batch := newOpportunisticBatch(f, false, time.Minute)
+	sig := fwk.PodSignature("sig")
+	batch.StoreScheduleResults(ctx, pod1, state, sig, "", "n0", others, 1)
+	if batch.state == nil {
+		t.Fatal("no batch was started")
+	}
+	sorted := batch.state.sortedNodes
+
+	lister.nodes = nodeInfoLister{testNodeInfo("n0", pod1), testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+	hint := batch.GetNodeHint(ctx, blockingPod("pod2"), sig, framework.NewCycleState(), 2)
+	if hint != "n1" && hint != "n2" {
+		t.Errorf("hint: got %q, want n1 or n2", hint)
+	}
+	if batch.state == nil || batch.state.sortedNodes != sorted {
+		t.Fatal("expected the cached nodes to be kept as sorted")
+	}
+	for _, s := range batch.state.sortedNodes.UnorderedList() {
+		if s.Randomizer != randomizers[s.Name] {
+			t.Errorf("node %s: tie-breaker drawn again", s.Name)
+		}
+	}
+}
+
 // TestBatchRescoreCachedNodesTieBreak checks that nodes left with equal scores after the last
 // chosen node dropped out don't keep the first pod's tie-breakers.
 func TestBatchRescoreCachedNodesTieBreak(t *testing.T) {
@@ -276,33 +388,125 @@ func TestBatchPreScoreSkipThenSuccess(t *testing.T) {
 }
 
 func TestCachedNodeScores(t *testing.T) {
-	plugins := []fwk.ScorePlugin{&maxNormalizedScorePlugin{name: "a"}, &maxNormalizedScorePlugin{name: "b"}}
 	full := []fwk.NodePluginScores{
-		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "a", Score: 1}, {Name: "b", Score: 2}}},
+		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "a", Score: 1}, {Name: "b", Score: 2}, {Name: "c", Score: 5}}},
 		// Out of plugin order.
-		{Name: "n2", RawScores: []fwk.PluginScore{{Name: "b", Score: 4}, {Name: "a", Score: 3}}},
+		{Name: "n2", RawScores: []fwk.PluginScore{{Name: "b", Score: 4}, {Name: "a", Score: 3}, {Name: "c", Score: 6}}},
 	}
-	want := map[string]fwk.NodeScoreList{
-		"a": {{Name: "n1", Score: 1}, {Name: "n2", Score: 3}},
-		"b": {{Name: "n1", Score: 2}, {Name: "n2", Score: 4}},
+	tests := []struct {
+		name      string
+		names     []string
+		positions []int
+		want      []fwk.NodeScoreList
+	}{
+		{
+			name:  "plugins in raw score order",
+			names: []string{"a", "b"},
+			want: []fwk.NodeScoreList{
+				{{Name: "n1", Score: 1}, {Name: "n2", Score: 3}},
+				{{Name: "n1", Score: 2}, {Name: "n2", Score: 4}},
+			},
+		},
+		{
+			name:      "subset of plugins at their positions",
+			names:     []string{"b", "c"},
+			positions: []int{1, 2},
+			want: []fwk.NodeScoreList{
+				{{Name: "n1", Score: 2}, {Name: "n2", Score: 4}},
+				{{Name: "n1", Score: 5}, {Name: "n2", Score: 6}},
+			},
+		},
 	}
-	var scratch fwk.NodeScoreList
-	for _, s := range []*fwk.NodeScoreList{nil, &scratch, &scratch} {
-		got, err := cachedNodeScores(plugins, full, s)
-		if err != nil {
-			t.Fatalf("cachedNodeScores: %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var scratch fwk.NodeScoreList
+			for _, s := range []*fwk.NodeScoreList{nil, &scratch, &scratch} {
+				got, err := cachedNodeScores(tt.names, tt.positions, full, s)
+				if err != nil {
+					t.Fatalf("cachedNodeScores: %v", err)
+				}
+				if diff := cmp.Diff(tt.want, got); diff != "" {
+					t.Errorf("per-plugin scores (-want,+got):\n%s", diff)
+				}
+			}
+			if len(scratch) != 4 {
+				t.Errorf("scratch has %d entries, want 4", len(scratch))
+			}
+
+			// The scratch holds n2's scores from the last call, at the same positions.
+			partial := []fwk.NodePluginScores{full[0], {Name: "n2", RawScores: []fwk.PluginScore{{Name: "z", Score: 3}}}}
+			if _, err := cachedNodeScores(tt.names, tt.positions, partial, &scratch); err == nil {
+				t.Error("expected an error for n2 without the plugins' raw scores")
+			}
+		})
+	}
+}
+
+// TestNormalizeCachedScoresColumns checks which columns normalizeCachedScores updates: those of
+// plugins with NormalizeScore, and those of rescored plugins without it, whose raw scores changed.
+func TestNormalizeCachedScoresColumns(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	a := &maxNormalizedScorePlugin{name: "a"}
+	r := rawScorePlugin{&maxNormalizedScorePlugin{name: "r"}}
+	f, _, err := newScoreBatchTestFramework(ctx, nil, a, r)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	// r's raw score of n1 changed from 30 to 60 since the scores were weighted; a's raw scores
+	// are now normalized without a node that had 100.
+	newScores := func() []fwk.NodePluginScores {
+		return []fwk.NodePluginScores{
+			{
+				Name:       "n1",
+				RawScores:  []fwk.PluginScore{{Name: "a", Score: 50}, {Name: "r", Score: 60}},
+				Scores:     []fwk.PluginScore{{Name: "a", Score: 50}, {Name: "r", Score: 30}, {Name: "extender", Score: 7}},
+				TotalScore: 87,
+			},
 		}
-		if diff := cmp.Diff(want, got); diff != "" {
-			t.Errorf("per-plugin scores (-want,+got):\n%s", diff)
-		}
 	}
-	if len(scratch) != 4 {
-		t.Errorf("scratch has %d entries, want 4", len(scratch))
+	tests := []struct {
+		name     string
+		rescored sets.Set[string]
+		want     []fwk.PluginScore
+		total    int64
+	}{
+		{
+			name:  "no rescore",
+			want:  []fwk.PluginScore{{Name: "a", Score: 100}, {Name: "r", Score: 30}, {Name: "extender", Score: 7}},
+			total: 137,
+		},
+		{
+			name:     "rescored plugin without NormalizeScore",
+			rescored: sets.New("r"),
+			want:     []fwk.PluginScore{{Name: "a", Score: 100}, {Name: "r", Score: 60}, {Name: "extender", Score: 7}},
+			total:    167,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scores := newScores()
+			changed, status := f.normalizeCachedScores(ctx, framework.NewCycleState(), &v1.Pod{}, scores, tt.rescored, nil)
+			if !status.IsSuccess() || !changed {
+				t.Fatalf("normalizeCachedScores: changed %v, %v", changed, status)
+			}
+			if diff := cmp.Diff(tt.want, scores[0].Scores); diff != "" {
+				t.Errorf("scores (-want,+got):\n%s", diff)
+			}
+			if scores[0].TotalScore != tt.total {
+				t.Errorf("total: got %d, want %d", scores[0].TotalScore, tt.total)
+			}
+		})
 	}
 
-	// The scratch holds n2's score of b from the last call, at the same position.
-	partial := []fwk.NodePluginScores{full[0], {Name: "n2", RawScores: []fwk.PluginScore{{Name: "a", Score: 3}}}}
-	if _, err := cachedNodeScores(plugins, partial, &scratch); err == nil {
-		t.Error("expected an error for n2 without b's raw score")
+	fOnlyRaw, _, err := newScoreBatchTestFramework(ctx, nil, r)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+	scores := []fwk.NodePluginScores{{Name: "n1", RawScores: []fwk.PluginScore{{Name: "r", Score: 60}}, Scores: []fwk.PluginScore{{Name: "r", Score: 30}}, TotalScore: 30}}
+	if changed, status := fOnlyRaw.normalizeCachedScores(ctx, framework.NewCycleState(), &v1.Pod{}, scores, nil, nil); !status.IsSuccess() || changed {
+		t.Errorf("normalizeCachedScores without NormalizeScore or rescore: changed %v, %v", changed, status)
+	}
+	if scores[0].Scores[0].Score != 30 || scores[0].TotalScore != 30 {
+		t.Errorf("scores changed: %v", scores[0])
 	}
 }

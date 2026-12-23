@@ -1775,88 +1775,135 @@ func (f *frameworkImpl) normalizeScoresWithStates(ctx context.Context, states sc
 		}
 		return nil
 	}
-	pluginToNodeScores, err := cachedNodeScores(plugins, scores, scratch)
+	names := make([]string, len(plugins))
+	for k, pl := range plugins {
+		names[k] = pl.Name()
+	}
+	lists, err := cachedNodeScores(names, nil, scores, scratch)
 	if err != nil {
 		return fwk.AsStatus(err)
+	}
+	pluginToNodeScores := make(map[string]fwk.NodeScoreList, len(plugins))
+	for k, name := range names {
+		pluginToNodeScores[name] = lists[k]
 	}
 	return f.normalizeScores(ctx, states, pod, plugins, scores, pluginToNodeScores, scratch != nil)
 }
 
-// normalizeCachedScores normalizes and weights the cached raw scores of every plugin that has
-// them, reading state, and replaces the nodes' normalized scores and totals. It runs no PreScore
-// or Score. Unlike NormalizeScores, the plugins are the ones that scored the nodes, so a plugin
-// that state doesn't skip but that didn't score them can't get an empty column. scratch is as for
-// normalizeScoresWithStates.
+// normalizeCachedScores normalizes and weights the cached raw scores again, reading state, after
+// the set of cached nodes changed. It runs no PreScore or Score. Only the columns that can change
+// are updated: those of plugins with NormalizeScore, whose result may depend on the other nodes,
+// and those of the plugins in rescored, whose raw scores changed. The other columns, including
+// any extender scores, keep their weighted scores, and each node's total changes by the
+// difference. It reports whether any column was updated. Unlike NormalizeScores, the plugins are
+// the ones that scored the nodes, so a plugin that state doesn't skip but that didn't score them
+// can't get an empty column. scratch is as for normalizeScoresWithStates.
 func (f *frameworkImpl) normalizeCachedScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
-	scores []fwk.NodePluginScores, scratch *fwk.NodeScoreList) *fwk.Status {
-	if len(scores) == 0 || len(scores[0].RawScores) == 0 {
-		// No plugin scored the nodes.
-		return nil
+	scores []fwk.NodePluginScores, rescored sets.Set[string], scratch *fwk.NodeScoreList) (bool, *fwk.Status) {
+	if len(scores) == 0 {
+		return false, nil
 	}
-	plugins := make([]fwk.ScorePlugin, 0, len(scores[0].RawScores))
-	for _, raw := range scores[0].RawScores {
+	var plugins []fwk.ScorePlugin
+	var names []string
+	// positions holds the index of each plugin of plugins in the nodes' RawScores and Scores.
+	var positions []int
+	for j, raw := range scores[0].RawScores {
 		pl, err := f.scorePluginByName(pod, raw.Name)
 		if err != nil {
-			return fwk.AsStatus(err)
+			return false, fwk.AsStatus(err)
+		}
+		if pl.ScoreExtensions() == nil && !rescored.Has(raw.Name) {
+			continue
 		}
 		plugins = append(plugins, pl)
+		names = append(names, raw.Name)
+		positions = append(positions, j)
 	}
-	pluginToNodeScores, err := cachedNodeScores(plugins, scores, scratch)
+	if len(plugins) == 0 {
+		return false, nil
+	}
+	lists, err := cachedNodeScores(names, positions, scores, scratch)
 	if err != nil {
-		return fwk.AsStatus(err)
+		return false, fwk.AsStatus(err)
 	}
-	return f.normalizeScores(ctx, scoreStates{def: state}, pod, plugins, scores, pluginToNodeScores, scratch != nil)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	weights := make([]int, len(plugins))
+	for k, name := range names {
+		weights[k] = f.scorePluginWeight[name]
+	}
+	if status := f.runNormalizeScore(ctx, scoreStates{def: state}, pod, plugins, lists); !status.IsSuccess() {
+		return false, status
+	}
+
+	errCh := parallelize.NewResultChannel[error]()
+	f.Parallelizer().Until(ctx, len(scores), func(index int) {
+		nodeScores := scores[index].Scores
+		for k, name := range names {
+			j := positions[k]
+			if j >= len(nodeScores) || nodeScores[j].Name != name {
+				j = slices.IndexFunc(nodeScores, func(s fwk.PluginScore) bool { return s.Name == name })
+				if j < 0 {
+					errCh.SendWithCancel(fmt.Errorf("node %q has no cached score for plugin %q", scores[index].Name, name), cancel)
+					return
+				}
+			}
+			weightedScore, err := weightNormalizedScore(name, lists[k][index].Score, weights[k])
+			if err != nil {
+				errCh.SendWithCancel(err, cancel)
+				return
+			}
+			scores[index].TotalScore += weightedScore - nodeScores[j].Score
+			nodeScores[j].Score = weightedScore
+		}
+	}, metrics.Score)
+	if err := errCh.Receive(); err != nil {
+		return false, fwk.AsStatus(fmt.Errorf("applying score defaultWeights on Score plugins: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return false, fwk.AsStatus(fmt.Errorf("applying score defaultWeights on Score plugins: %w", err))
+	}
+	return true, nil
 }
 
-// cachedNodeScores collects each plugin's raw scores of the nodes into per-plugin lists. Every
-// node must have a raw score of every plugin: NormalizeScore can't tell an empty entry from a node.
-// The lists share one backing array, which is *scratch if it is large enough; scratch is then set
-// to the array used.
-func cachedNodeScores(plugins []fwk.ScorePlugin, scores []fwk.NodePluginScores, scratch *fwk.NodeScoreList) (map[string]fwk.NodeScoreList, error) {
+// cachedNodeScores collects the raw scores of the named plugins on the nodes into per-plugin
+// lists, in the order of names. Every node must have a raw score of every plugin: NormalizeScore
+// can't tell an empty entry from a node. Each plugin's raw score is looked for first at the index
+// given by positions, or at its own index in names if positions is nil, which is where nodes
+// scored in one pass have it. The lists share one backing array, which is *scratch if it is large
+// enough; scratch is then set to the array used.
+func cachedNodeScores(names []string, positions []int, scores []fwk.NodePluginScores, scratch *fwk.NodeScoreList) ([]fwk.NodeScoreList, error) {
 	n := len(scores)
 	var backing fwk.NodeScoreList
-	if scratch != nil && cap(*scratch) >= len(plugins)*n {
-		backing = (*scratch)[:len(plugins)*n]
-		// The missing score check below must not see the entries of an earlier call.
-		clear(backing)
+	if scratch != nil && cap(*scratch) >= len(names)*n {
+		backing = (*scratch)[:len(names)*n]
 	} else {
-		backing = make(fwk.NodeScoreList, len(plugins)*n)
+		backing = make(fwk.NodeScoreList, len(names)*n)
 		if scratch != nil {
 			*scratch = backing
 		}
 	}
-	lists := make([]fwk.NodeScoreList, len(plugins))
-	pluginToNodeScores := make(map[string]fwk.NodeScoreList, len(plugins))
-	pluginIndex := make(map[string]int, len(plugins))
-	for k, pl := range plugins {
+	lists := make([]fwk.NodeScoreList, len(names))
+	for k := range names {
 		lists[k] = backing[k*n : (k+1)*n : (k+1)*n]
-		pluginToNodeScores[pl.Name()] = lists[k]
-		pluginIndex[pl.Name()] = k
 	}
 	for i, nodeScore := range scores {
-		found := 0
-		for j, rawScore := range nodeScore.RawScores {
-			// Nodes scored in one pass list their raw scores in plugin order.
-			k := j
-			if k >= len(plugins) || plugins[k].Name() != rawScore.Name {
-				var ok bool
-				if k, ok = pluginIndex[rawScore.Name]; !ok {
-					continue
+		raw := nodeScore.RawScores
+		for k, name := range names {
+			j := k
+			if positions != nil {
+				j = positions[k]
+			}
+			if j >= len(raw) || raw[j].Name != name {
+				j = slices.IndexFunc(raw, func(s fwk.PluginScore) bool { return s.Name == name })
+				if j < 0 {
+					return nil, fmt.Errorf("node %q has no cached raw score for plugin %q", nodeScore.Name, name)
 				}
 			}
-			lists[k][i] = fwk.NodeScore{Name: nodeScore.Name, Score: rawScore.Score}
-			found++
-		}
-		if found == len(plugins) {
-			continue
-		}
-		for k, pl := range plugins {
-			if lists[k][i].Name != nodeScore.Name {
-				return nil, fmt.Errorf("node %q has no cached raw score for plugin %q", nodeScore.Name, pl.Name())
-			}
+			lists[k][i] = fwk.NodeScore{Name: nodeScore.Name, Score: raw[j].Score}
 		}
 	}
-	return pluginToNodeScores, nil
+	return lists, nil
 }
 
 // normalizeScores normalizes and weights the per-plugin lists into the nodes' Scores and totals.
@@ -1876,26 +1923,8 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, states scoreStates,
 		weights[i] = f.scorePluginWeight[pl.Name()]
 	}
 
-	// Run NormalizeScore method for each ScorePlugin in parallel.
-	f.Parallelizer().Until(ctx, len(plugins), func(index int) {
-		pl := plugins[index]
-		if pl.ScoreExtensions() == nil {
-			return
-		}
-		status := f.runScoreExtension(ctx, pl, states.of(pl.Name()), pod, nodeScoreLists[index])
-		if !status.IsSuccess() {
-			err := fmt.Errorf("plugin %q failed with: %w", pl.Name(), statusError(status))
-			errCh.SendWithCancel(err, cancel)
-			return
-		}
-	}, metrics.Score)
-	if err := errCh.Receive(); err != nil {
-		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
-	}
-	// Until stops handing out work when the context is canceled, so a canceled pass may have
-	// left scores unnormalized without any plugin failing.
-	if err := ctx.Err(); err != nil {
-		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
+	if status := f.runNormalizeScore(ctx, states, pod, plugins, nodeScoreLists); !status.IsSuccess() {
+		return status
 	}
 
 	// Apply score weight for each ScorePlugin in parallel.
@@ -1926,6 +1955,36 @@ func (f *frameworkImpl) normalizeScores(ctx context.Context, states scoreStates,
 		return fwk.AsStatus(fmt.Errorf("applying score defaultWeights on Score plugins: %w", err))
 	}
 
+	return nil
+}
+
+// runNormalizeScore runs the NormalizeScore of each of plugins that has one, in parallel, on the
+// list at the same index of lists.
+func (f *frameworkImpl) runNormalizeScore(ctx context.Context, states scoreStates, pod *v1.Pod,
+	plugins []fwk.ScorePlugin, lists []fwk.NodeScoreList) *fwk.Status {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errCh := parallelize.NewResultChannel[error]()
+	f.Parallelizer().Until(ctx, len(plugins), func(index int) {
+		pl := plugins[index]
+		if pl.ScoreExtensions() == nil {
+			return
+		}
+		status := f.runScoreExtension(ctx, pl, states.of(pl.Name()), pod, lists[index])
+		if !status.IsSuccess() {
+			err := fmt.Errorf("plugin %q failed with: %w", pl.Name(), statusError(status))
+			errCh.SendWithCancel(err, cancel)
+			return
+		}
+	}, metrics.Score)
+	if err := errCh.Receive(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
+	}
+	// Until stops handing out work when the context is canceled, so a canceled pass may have
+	// left scores unnormalized without any plugin failing.
+	if err := ctx.Err(); err != nil {
+		return fwk.AsStatus(fmt.Errorf("running Normalize on Score plugins: %w", err))
+	}
 	return nil
 }
 
