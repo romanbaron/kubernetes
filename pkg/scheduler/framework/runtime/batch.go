@@ -49,7 +49,8 @@ type batchHandle interface {
 	HasClusterStateSignPlugins() bool
 	PreScoreExtensionPlugins() []framework.PreScoreExtensions
 	RescorePluginRawScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, pluginName string, nodes []fwk.NodeInfo, scores []fwk.NodePluginScores) *fwk.Status
-	normalizeCachedScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores, rescored sets.Set[string], scratch *fwk.NodeScoreList) (bool, *fwk.Status)
+	normalizeCachedScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod, scores []fwk.NodePluginScores, active []string, rescored sets.Set[string], scratch *fwk.NodeScoreList) (bool, *fwk.Status)
+	activeScorePlugins(pod *v1.Pod, state fwk.CycleState) []string
 }
 
 // OpportunisticBatching caches results from filtering and scoring when possible to optimize
@@ -82,7 +83,11 @@ type batchState struct {
 	// cluster state its PreFilter and PreScore read.
 	clusterSignature fwk.PodSignature
 	sortedNodes      framework.SortedScoredNodes
-	creationTime     time.Time
+	// activeScorePlugins are the score plugins that scored the cached nodes, in the order of every
+	// cached node's RawScores. A node scored again must be scored by the same plugins, or the
+	// cached nodes can't be normalized together.
+	activeScorePlugins []string
+	creationTime       time.Time
 	// hintPending is set when GetNodeHint pops a candidate from sortedNodes and
 	// cleared when StoreScheduleResults commits the result. If a pod fails after
 	// popping a hint without calling StoreScheduleResults, the next GetNodeHint
@@ -270,10 +275,11 @@ func (b *OpportunisticBatch) StoreScheduleResults(ctx context.Context, pod *v1.P
 			return
 		}
 		b.state = &batchState{
-			signature:        signature,
-			clusterSignature: clusterSignature,
-			sortedNodes:      otherNodes,
-			creationTime:     time.Now(),
+			signature:          signature,
+			clusterSignature:   clusterSignature,
+			sortedNodes:        otherNodes,
+			activeScorePlugins: scorePluginNames(otherNodes),
+			creationTime:       time.Now(),
 		}
 		if !b.initPreScoreExtensions(state) {
 			metrics.StoreScheduleResultsTotal.WithLabelValues(b.handle.ProfileName(), metrics.StoreResultBatchRefused).Inc()
@@ -427,6 +433,20 @@ func (b *OpportunisticBatch) refreshHintCandidates(ctx context.Context, pod *v1.
 	return b.rescoreCachedNodes(ctx, pod, state, cycleCount)
 }
 
+// scorePluginNames returns the names of the plugins that scored the nodes, which were all scored
+// by the same plugins in one scheduling cycle.
+func scorePluginNames(nodes framework.SortedScoredNodes) []string {
+	list := nodes.UnorderedList()
+	if len(list) == 0 {
+		return nil
+	}
+	names := make([]string, len(list[0].RawScores))
+	for i, raw := range list[0].RawScores {
+		names[i] = raw.Name
+	}
+	return names
+}
+
 func nodeHasPod(nodeInfo fwk.NodeInfo, uid types.UID) bool {
 	for _, p := range nodeInfo.GetPods() {
 		if p.GetPod().UID == uid {
@@ -536,7 +556,7 @@ func (b *OpportunisticBatch) rescoreCachedNodes(ctx context.Context, pod *v1.Pod
 	if normalizeState == nil {
 		normalizeState = state
 	}
-	changed, status := b.handle.normalizeCachedScores(ctx, normalizeState, pod, scores, rescored, &b.normalizeScratch)
+	changed, status := b.handle.normalizeCachedScores(ctx, normalizeState, pod, scores, b.state.activeScorePlugins, rescored, &b.normalizeScratch)
 	if !status.IsSuccess() {
 		b.logUnusableState(logger, cycleCount, metrics.BatchFlushNormalizeError, status.AsError())
 		return false
@@ -627,6 +647,12 @@ func (b *OpportunisticBatch) rescoreHintedNode(ctx context.Context, pod *v1.Pod,
 	}
 	if b.state.skippedExtensions.Len() > 0 {
 		rescoreState.SetSkipScorePlugins(rescoreState.GetSkipScorePlugins().Union(b.state.skippedExtensions))
+	}
+	// A plugin whose PreScore now skips the pod, or no longer does, would score this node but not
+	// the cached ones, or the other way around.
+	if !slices.Equal(b.handle.activeScorePlugins(pod, rescoreState), b.state.activeScorePlugins) {
+		b.logUnusableState(logger, cycleCount, metrics.BatchFlushScorePluginsChanged)
+		return false
 	}
 
 	freshScores, status := b.handle.runRawScorePluginsWithStates(ctx, states, pod, lastChosenNodeInfo)

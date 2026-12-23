@@ -252,7 +252,7 @@ func (n *fakeBatchPodNominator) TracksNominationInMemory(*v1.Pod) bool {
 
 const (
 	batchAttemptsHelp        = "Counts of results when we attempt to use batching, by scheduler profile. 'no_hint' covers every pod that asked for a hint and got none, including pods that later fail to schedule. 'hint_used' and 'hint_not_used' are recorded only when a node is selected, and say whether it was the hinted one."
-	batchCacheFlushedHelp    = "Counts of batch cache flushes by reason and scheduler profile. A flush is counted when an existing batch state is dropped instead of providing a hint. 'pod_skipped' means the previous pod was handled by another profile or failed to schedule, 'pod_nominated' means the pod has a nominated node, 'pod_incompatible' means the pod's signature is missing or differs from the batch's, 'expired' means the state is older than the maximum batch age, 'node_missing' means a node needed to reuse the state is no longer in the snapshot, 'rank_invalidated' means the ranks that order the nodes of the state no longer hold, 'cluster_state_mismatch' means the pod's cluster-state signature is missing or differs from the batch's, 'previous_pod_missing' means the previous batch pod is not on its chosen node while the batch updates PreScore state incrementally, 'add_pod_error' means a plugin failed to count a batch pod's placement in the batch's PreScore state, and 'filter_error', 'rank_error', 'prescore_error', 'rescore_error' and 'normalize_error' mean that phase failed while rescoring."
+	batchCacheFlushedHelp    = "Counts of batch cache flushes by reason and scheduler profile. A flush is counted when an existing batch state is dropped instead of providing a hint. 'pod_skipped' means the previous pod was handled by another profile or failed to schedule, 'pod_nominated' means the pod has a nominated node, 'pod_incompatible' means the pod's signature is missing or differs from the batch's, 'expired' means the state is older than the maximum batch age, 'node_missing' means a node needed to reuse the state is no longer in the snapshot, 'rank_invalidated' means the ranks that order the nodes of the state no longer hold, 'cluster_state_mismatch' means the pod's cluster-state signature is missing or differs from the batch's, 'previous_pod_missing' means the previous batch pod is not on its chosen node while the batch updates PreScore state incrementally, 'add_pod_error' means a plugin failed to count a batch pod's placement in the batch's PreScore state, 'score_plugins_changed' means PreScore skips a different set of score plugins for the pod than for the nodes of the state, and 'filter_error', 'rank_error', 'prescore_error', 'rescore_error' and 'normalize_error' mean that phase failed while rescoring."
 	storeScheduleResultsHelp = "Counts of the outcomes of storing scheduling results for batching, by scheduler profile. 'stored' means the pod seeded a batch, 'pod_not_batchable' means the pod has no signature, 'empty_list' means no other feasible nodes were left to cache, and 'batch_refused' means the pod's cluster state couldn't be signed or the batch's PreScore state couldn't be seeded from the pod. Pods that used the hinted node store nothing."
 )
 
@@ -1652,6 +1652,55 @@ func TestBatchRescoreRanked(t *testing.T) {
 				}
 			}
 			assertBatchCounters(t, testFwk.ProfileName(), wantAttempts, wantFlushes, 1)
+		})
+	}
+}
+
+// TestBatchScorePluginsChangeOnRescore checks that the batch is flushed when PreScore of the pod
+// skips a different set of score plugins than it skipped for the nodes of the batch. Scoring the
+// reinserted node with other plugins than the cached nodes would leave the nodes with columns
+// that can't be normalized together, such as when the reinserted node is popped and then drops
+// out.
+func TestBatchScorePluginsChangeOnRescore(t *testing.T) {
+	tests := []struct {
+		name string
+		// skipPreScore is plugin b's PreScore result for the first pod and for the reinsertion.
+		skipPreScore []bool
+	}{
+		{name: "Success to Skip", skipPreScore: []bool{false, true}},
+		{name: "Skip to Success", skipPreScore: []bool{true, false}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			a := &maxNormalizedScorePlugin{name: "a", scoreByNode: map[string]int64{"n0": 100, "n1": 40, "n2": 20, "n3": 10}}
+			b := &maxNormalizedScorePlugin{name: "b", scoreByNode: map[string]int64{"n0": 50, "n1": 10, "n2": 30, "n3": 20}, skipPreScore: tt.skipPreScore}
+			f, lister, err := newScoreBatchTestFramework(ctx, nil, a, b)
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+			pod1 := nonBlockingPod("pod1")
+			nodes := []fwk.NodeInfo{testNodeInfo("n0"), testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+			lister.nodes = nodes
+			state, others := scoreFirstPod(ctx, t, f, pod1, nodes, "n0")
+			batch := newOpportunisticBatch(f, false, time.Minute)
+			sig := fwk.PodSignature("sig")
+			batch.StoreScheduleResults(ctx, pod1, state, sig, "", "n0", others, 1)
+			if batch.state == nil {
+				t.Fatal("no batch was started")
+			}
+
+			// n0 stays feasible, so it is scored again for pod2 and reinserted.
+			lister.nodes = nodeInfoLister{testNodeInfo("n0", pod1), testNodeInfo("n1"), testNodeInfo("n2"), testNodeInfo("n3")}
+			resetBatchMetrics()
+			if hint := batch.GetNodeHint(ctx, nonBlockingPod("pod2"), sig, framework.NewCycleState(), 2); hint != "" {
+				t.Errorf("hint: got %q, want none", hint)
+			}
+			if batch.state != nil {
+				t.Error("the batch wasn't flushed")
+			}
+			assertBatchCounters(t, f.ProfileName(), map[string]int{metrics.BatchAttemptNoHint: 1},
+				map[string]int{metrics.BatchFlushScorePluginsChanged: 1}, 1)
 		})
 	}
 }

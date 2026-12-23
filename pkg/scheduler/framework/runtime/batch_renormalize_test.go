@@ -33,7 +33,6 @@ import (
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
-	"k8s.io/kubernetes/pkg/scheduler/metrics"
 )
 
 // maxNormalizedScorePlugin scales its raw scores so that the highest one becomes MaxNodeScore, as
@@ -42,15 +41,18 @@ type maxNormalizedScorePlugin struct {
 	name        string
 	scoreByNode map[string]int64
 	scoreCalls  atomic.Int32
-	// skipPreScore makes PreScore return Skip on this many calls, then Success.
-	skipPreScore int
+	// skipPreScore makes the i-th PreScore call return Skip if skipPreScore[i] is true, and
+	// Success otherwise.
+	skipPreScore  []bool
+	preScoreCalls int
 }
 
 func (pl *maxNormalizedScorePlugin) Name() string { return pl.name }
 
 func (pl *maxNormalizedScorePlugin) PreScore(context.Context, fwk.CycleState, *v1.Pod, []fwk.NodeInfo) *fwk.Status {
-	if pl.skipPreScore > 0 {
-		pl.skipPreScore--
+	call := pl.preScoreCalls
+	pl.preScoreCalls++
+	if call < len(pl.skipPreScore) && pl.skipPreScore[call] {
 		return fwk.NewStatus(fwk.Skip)
 	}
 	return nil
@@ -348,46 +350,6 @@ func TestBatchRescoreCachedNodesTieBreak(t *testing.T) {
 	t.Errorf("expected both tied nodes to be hinted, got %v", sets.List(seen))
 }
 
-// TestBatchPreScoreSkipThenSuccess covers a plugin whose PreScore skipped the first pod but not a
-// later one: the cached nodes have no raw score of that plugin, so the batch is flushed instead of
-// normalizing empty scores.
-func TestBatchPreScoreSkipThenSuccess(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-	a := &maxNormalizedScorePlugin{name: "a", scoreByNode: map[string]int64{"n0": 10, "n1": 20, "n2": 30}}
-	b := &maxNormalizedScorePlugin{name: "b", scoreByNode: map[string]int64{"n0": 10, "n1": 20, "n2": 30}, skipPreScore: 1}
-	f, lister, err := newScoreBatchTestFramework(ctx, nil, a, b)
-	if err != nil {
-		t.Fatalf("Failed to create framework: %v", err)
-	}
-	pod1 := nonBlockingPod("pod1")
-	nodes := []fwk.NodeInfo{testNodeInfo("n0"), testNodeInfo("n1"), testNodeInfo("n2")}
-	lister.nodes = nodes
-	state, others := scoreFirstPod(ctx, t, f, pod1, nodes, "n0")
-	for _, s := range others.UnorderedList() {
-		if len(s.RawScores) != 1 {
-			t.Fatalf("node %s: got raw scores %v, want only plugin a's", s.Name, s.RawScores)
-		}
-	}
-	batch := newOpportunisticBatch(f, false, time.Minute)
-	sig := fwk.PodSignature("sig")
-	batch.StoreScheduleResults(ctx, pod1, state, sig, "", "n0", others, 1)
-	if batch.state == nil {
-		t.Fatal("no batch was started")
-	}
-
-	// n0 stays feasible, so it is scored again with both plugins and normalized with the cache.
-	lister.nodes = nodeInfoLister{testNodeInfo("n0", pod1), testNodeInfo("n1"), testNodeInfo("n2")}
-	resetBatchMetrics()
-	if hint := batch.GetNodeHint(ctx, nonBlockingPod("pod2"), sig, framework.NewCycleState(), 2); hint != "" {
-		t.Errorf("hint: got %q, want none", hint)
-	}
-	if batch.state != nil {
-		t.Error("the batch wasn't flushed")
-	}
-	assertBatchCounters(t, f.ProfileName(), map[string]int{metrics.BatchAttemptNoHint: 1},
-		map[string]int{metrics.BatchFlushNormalizeError: 1}, 1)
-}
-
 func TestCachedNodeScores(t *testing.T) {
 	full := []fwk.NodePluginScores{
 		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "a", Score: 1}, {Name: "b", Score: 2}, {Name: "c", Score: 5}}},
@@ -486,7 +448,7 @@ func TestNormalizeCachedScoresColumns(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			scores := newScores()
-			changed, status := f.normalizeCachedScores(ctx, framework.NewCycleState(), &v1.Pod{}, scores, tt.rescored, nil)
+			changed, status := f.normalizeCachedScores(ctx, framework.NewCycleState(), &v1.Pod{}, scores, []string{"a", "r"}, tt.rescored, nil)
 			if !status.IsSuccess() || !changed {
 				t.Fatalf("normalizeCachedScores: changed %v, %v", changed, status)
 			}
@@ -504,7 +466,7 @@ func TestNormalizeCachedScoresColumns(t *testing.T) {
 		t.Fatalf("Failed to create framework: %v", err)
 	}
 	scores := []fwk.NodePluginScores{{Name: "n1", RawScores: []fwk.PluginScore{{Name: "r", Score: 60}}, Scores: []fwk.PluginScore{{Name: "r", Score: 30}}, TotalScore: 30}}
-	if changed, status := fOnlyRaw.normalizeCachedScores(ctx, framework.NewCycleState(), &v1.Pod{}, scores, nil, nil); !status.IsSuccess() || changed {
+	if changed, status := fOnlyRaw.normalizeCachedScores(ctx, framework.NewCycleState(), &v1.Pod{}, scores, []string{"r"}, nil, nil); !status.IsSuccess() || changed {
 		t.Errorf("normalizeCachedScores without NormalizeScore or rescore: changed %v, %v", changed, status)
 	}
 	if scores[0].Scores[0].Score != 30 || scores[0].TotalScore != 30 {

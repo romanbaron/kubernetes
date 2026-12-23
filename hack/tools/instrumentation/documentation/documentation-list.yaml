@@ -6614,8 +6614,10 @@
     signature is missing or differs from the batch's, 'previous_pod_missing' means
     the previous batch pod is not on its chosen node while the batch updates PreScore
     state incrementally, 'add_pod_error' means a plugin failed to count a batch pod's
-    placement in the batch's PreScore state, and 'filter_error', 'rank_error', 'prescore_error',
-    'rescore_error' and 'normalize_error' mean that phase failed while rescoring.
+    placement in the batch's PreScore state, 'score_plugins_changed' means PreScore
+    skips a different set of score plugins for the pod than for the nodes of the state,
+    and 'filter_error', 'rank_error', 'prescore_error', 'rescore_error' and 'normalize_error'
+    mean that phase failed while rescoring.
   type: Counter
   stabilityLevel: ALPHA
   labels:

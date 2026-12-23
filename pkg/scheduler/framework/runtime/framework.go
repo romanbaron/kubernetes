@@ -1796,10 +1796,11 @@ func (f *frameworkImpl) normalizeScoresWithStates(ctx context.Context, states sc
 // and those of the plugins in rescored, whose raw scores changed. The other columns, including
 // any extender scores, keep their weighted scores, and each node's total changes by the
 // difference. It reports whether any column was updated. Unlike NormalizeScores, the plugins are
-// the ones that scored the nodes, so a plugin that state doesn't skip but that didn't score them
-// can't get an empty column. scratch is as for normalizeScoresWithStates.
+// active, the ones that scored the nodes in the order of their RawScores, so a plugin that state
+// doesn't skip but that didn't score them can't get an empty column. scratch is as for
+// normalizeScoresWithStates.
 func (f *frameworkImpl) normalizeCachedScores(ctx context.Context, state fwk.CycleState, pod *v1.Pod,
-	scores []fwk.NodePluginScores, rescored sets.Set[string], scratch *fwk.NodeScoreList) (bool, *fwk.Status) {
+	scores []fwk.NodePluginScores, active []string, rescored sets.Set[string], scratch *fwk.NodeScoreList) (bool, *fwk.Status) {
 	if len(scores) == 0 {
 		return false, nil
 	}
@@ -1807,16 +1808,16 @@ func (f *frameworkImpl) normalizeCachedScores(ctx context.Context, state fwk.Cyc
 	var names []string
 	// positions holds the index of each plugin of plugins in the nodes' RawScores and Scores.
 	var positions []int
-	for j, raw := range scores[0].RawScores {
-		pl, err := f.scorePluginByName(pod, raw.Name)
+	for j, name := range active {
+		pl, err := f.scorePluginByName(pod, name)
 		if err != nil {
 			return false, fwk.AsStatus(err)
 		}
-		if pl.ScoreExtensions() == nil && !rescored.Has(raw.Name) {
+		if pl.ScoreExtensions() == nil && !rescored.Has(name) {
 			continue
 		}
 		plugins = append(plugins, pl)
-		names = append(names, raw.Name)
+		names = append(names, name)
 		positions = append(positions, j)
 	}
 	if len(plugins) == 0 {
@@ -1995,6 +1996,17 @@ func weightNormalizedScore(plugin string, score int64, weight int) (int64, error
 			plugin, score, fwk.MinScore, fwk.MaxScore)
 	}
 	return score * int64(weight), nil
+}
+
+// activeScorePlugins returns the names of the score plugins that score pod with state, in the
+// order that they score it.
+func (f *frameworkImpl) activeScorePlugins(pod *v1.Pod, state fwk.CycleState) []string {
+	plugins := f.nonSkippedScorePlugins(pluginsForPod(f, pod, f.scorePlugins, f.resizeScorePlugins), state)
+	names := make([]string, len(plugins))
+	for i, pl := range plugins {
+		names[i] = pl.Name()
+	}
+	return names
 }
 
 // nonSkippedScorePlugins returns score plugins that have not been marked for skipping in the cycle state.

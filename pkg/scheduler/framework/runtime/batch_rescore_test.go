@@ -1117,7 +1117,7 @@ func TestRescoreAndNormalizeCachedScores(t *testing.T) {
 	if status := f.RescorePluginRawScores(ctx, state, &v1.Pod{}, "configurableScore", nodes, scores); !status.IsSuccess() {
 		t.Fatalf("RescorePluginRawScores: %v", status)
 	}
-	if changed, status := f.normalizeCachedScores(ctx, state, &v1.Pod{}, scores, sets.New("configurableScore"), nil); !status.IsSuccess() || !changed {
+	if changed, status := f.normalizeCachedScores(ctx, state, &v1.Pod{}, scores, []string{"configurableScore"}, sets.New("configurableScore"), nil); !status.IsSuccess() || !changed {
 		t.Fatalf("normalizeCachedScores: changed %v, %v", changed, status)
 	}
 	want := []fwk.NodePluginScores{
@@ -1129,14 +1129,14 @@ func TestRescoreAndNormalizeCachedScores(t *testing.T) {
 	}
 
 	unknown := []fwk.NodePluginScores{{Name: "n1", RawScores: []fwk.PluginScore{{Name: "missing", Score: 1}}}}
-	if _, status := f.normalizeCachedScores(ctx, state, &v1.Pod{}, unknown, nil, nil); status.IsSuccess() {
+	if _, status := f.normalizeCachedScores(ctx, state, &v1.Pod{}, unknown, []string{"missing"}, nil, nil); status.IsSuccess() {
 		t.Error("expected an error for an unknown plugin")
 	}
 	partial := []fwk.NodePluginScores{
 		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: 1}}},
 		{Name: "n2"},
 	}
-	if _, status := f.normalizeCachedScores(ctx, state, &v1.Pod{}, partial, nil, nil); status.IsSuccess() {
+	if _, status := f.normalizeCachedScores(ctx, state, &v1.Pod{}, partial, []string{"configurableScore"}, nil, nil); status.IsSuccess() {
 		t.Error("expected an error for a node without the plugin's raw score")
 	}
 	if status := f.RescorePluginRawScores(ctx, state, &v1.Pod{}, "configurableScore", nil, scores); status.IsSuccess() {
