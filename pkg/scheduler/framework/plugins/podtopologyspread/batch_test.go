@@ -116,9 +116,9 @@ func addPod(ctx context.Context, t *testing.T, p *PodTopologySpread, batchState 
 	if err != nil {
 		t.Fatal(err)
 	}
-	rescoreOtherNodes, status := p.PreScoreExtensions().AddPod(ctx, batchState, placed, nodeInfo)
+	rescoreOtherNodes, status := p.AddPodToPreScoreState(ctx, batchState, placed, nodeInfo)
 	if !status.IsSuccess() {
-		t.Fatalf("AddPod of %s on %s: %v", placed.Name, nodeName, status)
+		t.Fatalf("AddPodToPreScoreState of %s on %s: %v", placed.Name, nodeName, status)
 	}
 	return rescoreOtherNodes
 }
@@ -287,9 +287,9 @@ func zoneCounts(s *preScoreState) map[string]int64 {
 	return out
 }
 
-// TestSpreadPreScoreExtensionsAddPod counts placements in a clone of the first pod's CycleState,
+// TestSpreadAddPodToPreScoreState counts placements in a clone of the first pod's CycleState,
 // as the batch does, and checks that the first pod's state is unchanged.
-func TestSpreadPreScoreExtensionsAddPod(t *testing.T) {
+func TestSpreadAddPodToPreScoreState(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -303,7 +303,7 @@ func TestSpreadPreScoreExtensionsAddPod(t *testing.T) {
 	batchState := state.Clone()
 
 	if !addPod(ctx, t, p, batchState, first, "node-a") {
-		t.Error("a zone constraint applies, so AddPod must ask to rescore the other nodes")
+		t.Error("a zone constraint applies, so AddPodToPreScoreState must ask to rescore the other nodes")
 	}
 	addPod(ctx, t, p, batchState, webPod("p2", "ns1"), "node-b")
 	// Not counted: labels the selector doesn't match.
@@ -330,8 +330,8 @@ func TestSpreadPreScoreExtensionsAddPod(t *testing.T) {
 		t.Errorf("raw scores: node-a %d, node-b %d; want node-a > node-b", a, b)
 	}
 
-	if _, status := p.PreScoreExtensions().AddPod(ctx, framework.NewCycleState(), first, nodeA); status.IsSuccess() {
-		t.Error("AddPod without PreScore state must fail, so the batch is dropped")
+	if _, status := p.AddPodToPreScoreState(ctx, framework.NewCycleState(), first, nodeA); status.IsSuccess() {
+		t.Error("AddPodToPreScoreState without PreScore state must fail, so the batch is dropped")
 	}
 }
 
@@ -481,7 +481,7 @@ func TestScoreNodeInUncountedDomain(t *testing.T) {
 	}
 }
 
-// TestSpreadPreScoreExtensionMatchesPreScore places pods through AddPod and checks that the
+// TestSpreadPreScoreExtensionMatchesPreScore places pods through AddPodToPreScoreState and checks that the
 // resulting counts, and the scores computed from them, equal what a fresh PreScore produces on a
 // snapshot that already contains those pods.
 func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
@@ -573,10 +573,10 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 				t.Fatal(err)
 			}
 			if diff := cmp.Diff(podCounts(want), podCounts(updated)); diff != "" {
-				t.Errorf("counts (-fresh PreScore, +AddPod):\n%s", diff)
+				t.Errorf("counts (-fresh PreScore, +AddPodToPreScoreState):\n%s", diff)
 			}
 			if !want.IgnoredNodes.Equal(updated.IgnoredNodes) {
-				t.Errorf("ignored nodes: fresh PreScore %v, AddPod %v", want.IgnoredNodes, updated.IgnoredNodes)
+				t.Errorf("ignored nodes: fresh PreScore %v, AddPodToPreScoreState %v", want.IgnoredNodes, updated.IgnoredNodes)
 			}
 			nodeInfos, err := fresh.sharedLister.NodeInfos().List()
 			if err != nil {
@@ -597,7 +597,7 @@ func TestSpreadPreScoreExtensionMatchesPreScore(t *testing.T) {
 				return list
 			}
 			if diff := cmp.Diff(scores(freshState), scores(batchState)); diff != "" {
-				t.Errorf("normalized scores (-fresh PreScore, +AddPod):\n%s", diff)
+				t.Errorf("normalized scores (-fresh PreScore, +AddPodToPreScoreState):\n%s", diff)
 			}
 		})
 	}

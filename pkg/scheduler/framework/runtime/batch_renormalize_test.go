@@ -153,8 +153,9 @@ func TestBatchDroppedNodeRenormalizesCachedScores(t *testing.T) {
 		{name: "no rescore pending"},
 		{
 			name: "rescore pending",
-			// Each node has its own zone, so only n0 is penalized, but AddPod still asks for a
-			// rescore. extScore normalizes every node to 100 regardless of the other nodes.
+			// Each node has its own zone, so only n0 is penalized, but AddPodToPreScoreState still
+			// asks for a rescore. extScore normalizes every node to 100 regardless of the other
+			// nodes.
 			ext: &extScorePlugin{zones: map[string]string{"n0": "z0", "n1": "z1", "n2": "z2"}},
 		},
 	}

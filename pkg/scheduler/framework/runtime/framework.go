@@ -80,7 +80,7 @@ type frameworkImpl struct {
 	clusterStateSignPlugins []fwk.ClusterStateSignPlugin
 	// preScoreExtensionPlugins are the plugins with PreScoreExtensions that are enabled at both
 	// PreScore and Score.
-	preScoreExtensionPlugins  []framework.PreScoreExtensionsProvider
+	preScoreExtensionPlugins  []framework.PreScoreExtensions
 	podGroupPostFilterPlugins []fwk.PodGroupPostFilterPlugin
 	rankNodesPlugins          []framework.RankNodesPlugin
 	nominationExtensions      []framework.NominationExtensions
@@ -1042,7 +1042,7 @@ func (f *frameworkImpl) computeBatchablePlugins() {
 		if !scoring.Has(pl.Name()) {
 			continue
 		}
-		if p, ok := pl.(framework.PreScoreExtensionsProvider); ok {
+		if p, ok := pl.(framework.PreScoreExtensions); ok {
 			f.preScoreExtensionPlugins = append(f.preScoreExtensionPlugins, p)
 		}
 	}
@@ -2192,7 +2192,7 @@ func (f *frameworkImpl) HasClusterStateSignPlugins() bool {
 
 // PreScoreExtensionPlugins returns the plugins with PreScoreExtensions that are enabled at both
 // PreScore and Score.
-func (f *frameworkImpl) PreScoreExtensionPlugins() []framework.PreScoreExtensionsProvider {
+func (f *frameworkImpl) PreScoreExtensionPlugins() []framework.PreScoreExtensions {
 	return f.preScoreExtensionPlugins
 }
 

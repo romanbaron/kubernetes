@@ -184,40 +184,34 @@ type RankNodesPlugin interface {
 	RankNodes(ctx context.Context, state fwk.CycleState, pod *v1.Pod, nodes []fwk.NodeInfo) ([]NodeWithRank, *fwk.Status)
 }
 
-// PreScoreExtensionsProvider is an optional internal interface for PreScorePlugin
-// implementations that can incrementally update their PreScore state when a batch pod is placed.
-// The framework uses it only for plugins enabled at both PreScore and Score.
-//
-// The accessor keeps AddPod from colliding with PreFilterExtensions.AddPod on plugins that
-// implement both.
-type PreScoreExtensionsProvider interface {
-	fwk.PreScorePlugin
-	// PreScoreExtensions returns the plugin's PreScoreExtensions, or nil if it has none.
-	PreScoreExtensions() PreScoreExtensions
-}
-
-// PreScoreExtensions updates a plugin's PreScore state inside a batch-owned CycleState: a clone
-// of the batch's first pod's CycleState, taken after its PreScore and Score.
+// PreScoreExtensions is an optional interface for plugins that can incrementally update their
+// PreScore state when a batch pod is placed. The framework uses it only for plugins enabled at
+// both PreScore and Score. The state lives in a batch-owned CycleState: a clone of the batch's
+// first pod's CycleState, taken after its PreScore and Score.
 //
 // Contract:
-//   - In Score and NormalizeScore, the plugin must read only state written by PreScore and AddPod,
-//     never state from PreFilter or Filter: during a batch, those run for a different CycleState.
-//   - Any StateData mutated by AddPod must deep-copy its mutable fields in Clone(), so mutating
-//     the batch's cloned CycleState never aliases the first pod's live CycleState.
+//   - In Score and NormalizeScore, the plugin must read only state written by PreScore and
+//     AddPodToPreScoreState, never state from PreFilter or Filter: during a batch, those run for a
+//     different CycleState.
+//   - Any StateData mutated by AddPodToPreScoreState must deep-copy its mutable fields in Clone(),
+//     so mutating the batch's cloned CycleState never aliases the first pod's live CycleState.
 //
 // Placing a batch pod must not change which of the other nodes are feasible; plugins refuse to
 // sign pods for which it would.
 //
 // The interface is internal to kube-scheduler and only used by opportunistic batching.
 type PreScoreExtensions interface {
-	// AddPod counts placedPod, a pod of the batch that was assigned to nodeInfo's node, in the
-	// plugin's PreScore state in state. It is called for every batch pod, including the one that
-	// started the batch, which the PreScore state doesn't include yet.
+	fwk.Plugin
+	// AddPodToPreScoreState counts placedPod, a pod of the batch that was assigned to nodeInfo's
+	// node, in the plugin's PreScore state in state. It is called for every batch pod, including
+	// the one that started the batch, which the PreScore state doesn't include yet.
 	//
 	// rescoreOtherNodes reports whether the placement can change the plugin's raw score on nodes
 	// other than nodeInfo's; if false, the batch doesn't rescore the other cached nodes for it.
 	// A non-success status, including Skip, ends the batch.
-	AddPod(ctx context.Context, state fwk.CycleState, placedPod *v1.Pod, nodeInfo fwk.NodeInfo) (rescoreOtherNodes bool, status *fwk.Status)
+	AddPodToPreScoreState(
+		ctx context.Context, state fwk.CycleState, placedPod *v1.Pod, nodeInfo fwk.NodeInfo,
+	) (rescoreOtherNodes bool, status *fwk.Status)
 }
 
 // NominationEvent describes resources which became available, as the

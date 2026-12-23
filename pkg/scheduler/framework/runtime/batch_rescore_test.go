@@ -143,9 +143,9 @@ type extScorePlugin struct {
 }
 
 var (
-	_ framework.PreScoreExtensionsProvider = &extScorePlugin{}
-	_ fwk.ScorePlugin                      = &extScorePlugin{}
-	_ fwk.FilterPlugin                     = &extScorePlugin{}
+	_ framework.PreScoreExtensions = &extScorePlugin{}
+	_ fwk.ScorePlugin              = &extScorePlugin{}
+	_ fwk.FilterPlugin             = &extScorePlugin{}
 )
 
 func (pl *extScorePlugin) Name() string { return extScoreName }
@@ -230,16 +230,7 @@ func (pl *extScorePlugin) NormalizeScore(_ context.Context, state fwk.CycleState
 	return nil
 }
 
-func (pl *extScorePlugin) PreScoreExtensions() framework.PreScoreExtensions {
-	return extScoreExtensions{pl}
-}
-
-type extScoreExtensions struct {
-	pl *extScorePlugin
-}
-
-func (e extScoreExtensions) AddPod(_ context.Context, state fwk.CycleState, placed *v1.Pod, nodeInfo fwk.NodeInfo) (bool, *fwk.Status) {
-	pl := e.pl
+func (pl *extScorePlugin) AddPodToPreScoreState(_ context.Context, state fwk.CycleState, placed *v1.Pod, nodeInfo fwk.NodeInfo) (bool, *fwk.Status) {
 	node := nodeInfo.Node().Name
 	pl.placed = append(pl.placed, placed.Name+"@"+node)
 	if pl.addPodStatus != nil {
@@ -619,7 +610,7 @@ func TestBatchPreScoreExtensions(t *testing.T) {
 				t.Errorf("rescore pending after the first placement: got %v, want %v", got, want)
 			}
 			if s, _ := readExtState(firstState); s.penalty["n1"] != 0 {
-				t.Errorf("AddPod changed the first pod's CycleState: %v", s.penalty)
+				t.Errorf("AddPodToPreScoreState changed the first pod's CycleState: %v", s.penalty)
 			}
 
 			n1 := testNodeInfo("n1", pod1)
@@ -675,7 +666,7 @@ var cmpSortStrings = cmp.Transformer("sort", func(in []string) []string {
 })
 
 // TestBatchPreScoreExtensionsSkipped checks that a plugin PreScore skipped for the first pod gets
-// no AddPod calls, isn't run again during the batch and stays skipped for Score.
+// no AddPodToPreScoreState calls, isn't run again during the batch and stays skipped for Score.
 func TestBatchPreScoreExtensionsSkipped(t *testing.T) {
 	_, ctx := ktesting.NewTestContext(t)
 	ext := &extScorePlugin{skipPreScore: true}
@@ -719,7 +710,7 @@ func TestBatchPreScoreExtensionsSkipped(t *testing.T) {
 	}
 }
 
-// TestBatchPreScoreExtensionsAddPodFailure checks that a non-success AddPod refuses the batch when
+// TestBatchPreScoreExtensionsAddPodFailure checks that a non-success AddPodToPreScoreState refuses the batch when
 // it is created, and drops it when a hinted pod is placed.
 func TestBatchPreScoreExtensionsAddPodFailure(t *testing.T) {
 	for _, code := range []fwk.Code{fwk.Skip, fwk.Error} {
@@ -762,7 +753,7 @@ func TestBatchPreScoreExtensionsAddPodFailure(t *testing.T) {
 					batch.StoreScheduleResults(ctx, pod2, framework.NewCycleState(), sig, hint, hint, nil, 2)
 				}
 				if batch.state != nil {
-					t.Error("the batch survived a failed AddPod")
+					t.Error("the batch survived a failed AddPodToPreScoreState")
 				}
 				// A batch that can't count its first pod is never started, so nothing is flushed.
 				wantStore := map[string]int{metrics.StoreResultBatchRefused: 1}

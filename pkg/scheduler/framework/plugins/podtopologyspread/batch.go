@@ -30,9 +30,8 @@ import (
 )
 
 var (
-	_ fwk.ClusterStateSignPlugin           = &PodTopologySpread{}
-	_ framework.PreScoreExtensionsProvider = &PodTopologySpread{}
-	_ framework.PreScoreExtensions         = spreadPreScoreExtensions{}
+	_ fwk.ClusterStateSignPlugin   = &PodTopologySpread{}
+	_ framework.PreScoreExtensions = &PodTopologySpread{}
 )
 
 const defaultSelectorSignerName = "PodTopologySpread.DefaultSelector"
@@ -93,23 +92,13 @@ func (pl *PodTopologySpread) cycleDefaultSelector(ctx context.Context, state fwk
 	}
 }
 
-// PreScoreExtensions returns the batch's incremental update of the spread counts.
-func (pl *PodTopologySpread) PreScoreExtensions() framework.PreScoreExtensions {
-	return spreadPreScoreExtensions{pl: pl}
-}
-
-// spreadPreScoreExtensions updates the spread counts in a batch's CycleState. Placing a batch pod
-// in a domain changes the score of every node in that domain.
-type spreadPreScoreExtensions struct {
-	pl *PodTopologySpread
-}
-
-// AddPod applies PreScore's counting rules to placedPod. Batch pods share their signature, which
-// covers the namespace, the constraints and the node inclusion inputs, so placedPod stands in for
-// the pod the counts were built for. Hostname counts are not kept in the state; Score reads them
-// from the snapshot, so they only change the placed node's score. The other nodes need rescoring
-// only if a domain count changed.
-func (e spreadPreScoreExtensions) AddPod(ctx context.Context, state fwk.CycleState, placedPod *v1.Pod, nodeInfo fwk.NodeInfo) (bool, *fwk.Status) {
+// AddPodToPreScoreState updates the spread counts in a batch's CycleState, applying PreScore's
+// counting rules to placedPod. Placing a batch pod in a domain changes the score of every node in
+// that domain. Batch pods share their signature, which covers the namespace, the constraints and
+// the node inclusion inputs, so placedPod stands in for the pod the counts were built for.
+// Hostname counts are not kept in the state; Score reads them from the snapshot, so they only
+// change the placed node's score. The other nodes need rescoring only if a domain count changed.
+func (pl *PodTopologySpread) AddPodToPreScoreState(ctx context.Context, state fwk.CycleState, placedPod *v1.Pod, nodeInfo fwk.NodeInfo) (bool, *fwk.Status) {
 	s, err := getPreScoreState(state)
 	if err != nil {
 		return false, fwk.AsStatus(err)
@@ -119,12 +108,12 @@ func (e spreadPreScoreExtensions) AddPod(ctx context.Context, state fwk.CycleSta
 		return false, nil
 	}
 	requiredNodeAffinity := nodeaffinity.GetRequiredNodeAffinity(placedPod)
-	if !e.pl.enableNodeInclusionPolicyInPodTopologySpread {
+	if !pl.enableNodeInclusionPolicyInPodTopologySpread {
 		if match, _ := requiredNodeAffinity.Match(node); !match {
 			return false, nil
 		}
 	}
-	requireAllTopologies := len(placedPod.Spec.TopologySpreadConstraints) > 0 || !e.pl.systemDefaulted
+	requireAllTopologies := len(placedPod.Spec.TopologySpreadConstraints) > 0 || !pl.systemDefaulted
 	if requireAllTopologies && !nodeLabelsMatchSpreadConstraints(node.Labels, s.Constraints) {
 		return false, nil
 	}
@@ -135,8 +124,8 @@ func (e spreadPreScoreExtensions) AddPod(ctx context.Context, state fwk.CycleSta
 		if c.TopologyKey == v1.LabelHostname {
 			continue
 		}
-		if e.pl.enableNodeInclusionPolicyInPodTopologySpread &&
-			!c.matchNodeInclusionPolicies(logger, placedPod, node, requiredNodeAffinity, e.pl.enableTaintTolerationComparisonOperators) {
+		if pl.enableNodeInclusionPolicyInPodTopologySpread &&
+			!c.matchNodeInclusionPolicies(logger, placedPod, node, requiredNodeAffinity, pl.enableTaintTolerationComparisonOperators) {
 			continue
 		}
 		cnt := s.TopologyValueToPodCounts[i][node.Labels[c.TopologyKey]]
