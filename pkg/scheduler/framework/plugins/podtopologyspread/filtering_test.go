@@ -3592,6 +3592,34 @@ func TestPodTopoSignatures(t *testing.T) {
 			scheduleable: false,
 		},
 		{
+			// A filter constraint makes hinted nodes infeasible as pods land, so matchLabelKeys
+			// narrowing the selector does not make it signable.
+			name: "pod w DoNotSchedule constraint and matchLabelKeys",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "p",
+					Namespace: "ns-a",
+					Labels:    map[string]string{"app": "foo", "pod-template-hash": "abc"},
+				},
+				Spec: v1.PodSpec{
+					TopologySpreadConstraints: []v1.TopologySpreadConstraint{
+						{
+							MaxSkew:           1,
+							TopologyKey:       "zone",
+							WhenUnsatisfiable: v1.DoNotSchedule,
+							LabelSelector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "foo"}},
+							MatchLabelKeys:    []string{"pod-template-hash"},
+						},
+					},
+				},
+			},
+			config: config.PodTopologySpreadArgs{
+				DefaultingType: "System",
+			},
+			matchLabelKeys: true,
+			scheduleable:   false,
+		},
+		{
 			name: "pod w ScheduleAnyway constraints",
 			pod: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web", "hash": "h1"}},

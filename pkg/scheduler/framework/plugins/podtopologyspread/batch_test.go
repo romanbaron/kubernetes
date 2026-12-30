@@ -196,6 +196,20 @@ func TestSignPodWithClusterState(t *testing.T) {
 			},
 		},
 		{
+			name: "system defaults, a Service in the pod's namespace selects the pod",
+			args: config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
+			objs: []runtime.Object{&v1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns-b"},
+				Spec:       v1.ServiceSpec{Selector: map[string]string{"app": "bar"}},
+			}},
+			pod:          st.MakePod().Name("p1").Namespace("ns-b").Label("app", "bar").Obj(),
+			wantFragment: true,
+			wantCluster:  `{"PodTopologySpread.DefaultSelector":"app=bar"}`,
+			equal:        []*v1.Pod{st.MakePod().Name("p2").Namespace("ns-b").Label("app", "bar").Obj()},
+			// No Service selects the same labels in ns-a.
+			different: []*v1.Pod{st.MakePod().Name("p3").Namespace("ns-a").Label("app", "bar").Obj()},
+		},
+		{
 			name:      "explicit ScheduleAnyway constraint",
 			args:      config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting},
 			objs:      []runtime.Object{webService("ns1")},
@@ -681,6 +695,58 @@ func mustResolveClusterState(ctx context.Context, t *testing.T, state fwk.CycleS
 		t.Fatal("no cluster-state memo in the cycle state")
 	}
 	return sig
+}
+
+// TestDefaultSelectorSignatureFollowsServicesAcrossAttempts changes the Services in the pod's
+// namespace while the pod waits in the queue, and checks the exact default selector each
+// attempt signs.
+func TestDefaultSelectorSignatureFollowsServicesAcrossAttempts(t *testing.T) {
+	barService := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns-b"},
+		Spec:       v1.ServiceSpec{Selector: map[string]string{"app": "bar"}},
+	}
+	tests := []struct {
+		name                        string
+		queued, nextAttempt         []*v1.Service
+		wantQueued, wantNextAttempt string
+	}{
+		{
+			name:            "Service created after the pod is queued",
+			nextAttempt:     []*v1.Service{barService},
+			wantQueued:      `{"PodTopologySpread.DefaultSelector":""}`,
+			wantNextAttempt: `{"PodTopologySpread.DefaultSelector":"app=bar"}`,
+		},
+		{
+			name:            "Service deleted after the pod is queued",
+			queued:          []*v1.Service{barService},
+			wantQueued:      `{"PodTopologySpread.DefaultSelector":"app=bar"}`,
+			wantNextAttempt: `{"PodTopologySpread.DefaultSelector":""}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			args := config.PodTopologySpreadArgs{DefaultingType: config.SystemDefaulting}
+			pl := plugintesting.SetupPluginWithInformers(ctx, t, podTopologySpreadFunc, &args, cache.NewSnapshot(nil, batchTestNodes()), nil)
+			p := pl.(*PodTopologySpread)
+			pod := st.MakePod().Name("p1").Namespace("ns-b").Label("app", "bar").Obj()
+
+			var calls int
+			setServices(t, p, tt.queued...)
+			if got := mustResolveClusterState(ctx, t, installMemo(p, pod, &calls, nil)); string(got) != tt.wantQueued {
+				t.Errorf("first attempt: got %s, want %s", got, tt.wantQueued)
+			}
+			setServices(t, p, tt.nextAttempt...)
+			if got := mustResolveClusterState(ctx, t, installMemo(p, pod, &calls, nil)); string(got) != tt.wantNextAttempt {
+				t.Errorf("next attempt: got %s, want %s", got, tt.wantNextAttempt)
+			}
+			if calls != 2 {
+				t.Errorf("cluster state signed %d times, want once per attempt", calls)
+			}
+		})
+	}
 }
 
 // TestPreScoreUsesAttemptClusterState changes the Services selecting the pod in the middle of a

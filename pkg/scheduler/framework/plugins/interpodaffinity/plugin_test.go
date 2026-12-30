@@ -706,6 +706,55 @@ func TestPodAffinitySignature(t *testing.T) {
 			},
 			schedulable: false,
 		},
+		{
+			name: "required pod affinity on zone",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "ns-a",
+					Labels:    map[string]string{"foo": "bar"},
+				},
+				Spec: v1.PodSpec{
+					Affinity: &v1.Affinity{
+						PodAffinity: &v1.PodAffinity{
+							RequiredDuringSchedulingIgnoredDuringExecution: []v1.PodAffinityTerm{
+								{
+									LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}},
+									TopologyKey:   "zone",
+								},
+							},
+						},
+					},
+				},
+			},
+			schedulable: false,
+		},
+		{
+			// Each placement changes the anti-affinity score of every node in the same rack, which
+			// the cached hints would miss, so even a preferred term is not signable.
+			name: "preferred pod anti-affinity on rack",
+			pod: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "ns-b",
+					Labels:    map[string]string{"foo": "bar"},
+				},
+				Spec: v1.PodSpec{
+					Affinity: &v1.Affinity{
+						PodAntiAffinity: &v1.PodAntiAffinity{
+							PreferredDuringSchedulingIgnoredDuringExecution: []v1.WeightedPodAffinityTerm{
+								{
+									Weight: 10,
+									PodAffinityTerm: v1.PodAffinityTerm{
+										LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}},
+										TopologyKey:   "rack",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			schedulable: false,
+		},
 	}
 
 	for _, test := range tests {
@@ -719,8 +768,8 @@ func TestPodAffinitySignature(t *testing.T) {
 			p := pl.(*InterPodAffinity)
 			signature, status := p.SignPod(ctx, test.pod)
 
-			if !status.IsSuccess() && test.schedulable {
-				t.Fatalf("Expected success, got %v", status)
+			if status.IsSuccess() != test.schedulable {
+				t.Fatalf("Expected signable=%v, got %v", test.schedulable, status)
 			}
 
 			if diff := cmp.Diff(test.expectedSignature, signature); diff != "" {
