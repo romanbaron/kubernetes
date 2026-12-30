@@ -3692,6 +3692,9 @@ func TestPodTopoSignatures(t *testing.T) {
 			if status.IsSuccess() != test.scheduleable {
 				t.Fatalf("Expected signable=%v, got %v", test.scheduleable, status)
 			}
+			if !test.scheduleable && status.Code() != fwk.Unschedulable {
+				t.Fatalf("Expected an Unschedulable status for an unsignable pod, got %v", status)
+			}
 
 			if diff := cmp.Diff(test.expectedSignature, signature); diff != "" {
 				t.Fatalf("Diff %s", diff)

@@ -771,6 +771,9 @@ func TestPodAffinitySignature(t *testing.T) {
 			if status.IsSuccess() != test.schedulable {
 				t.Fatalf("Expected signable=%v, got %v", test.schedulable, status)
 			}
+			if !test.schedulable && status.Code() != fwk.Unschedulable {
+				t.Fatalf("Expected an Unschedulable status for an unsignable pod, got %v", status)
+			}
 
 			if diff := cmp.Diff(test.expectedSignature, signature); diff != "" {
 				t.Fatalf("Diff %s", diff)

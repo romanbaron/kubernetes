@@ -697,9 +697,10 @@ func mustResolveClusterState(ctx context.Context, t *testing.T, state fwk.CycleS
 	return sig
 }
 
-// TestDefaultSelectorSignatureFollowsServicesAcrossAttempts changes the Services in the pod's
-// namespace while the pod waits in the queue, and checks the exact default selector each
-// attempt signs.
+// TestDefaultSelectorSignatureFollowsServicesAcrossAttempts simulates two scheduling attempts of
+// a queued pod, installing a fresh cluster-state memo for each, and changes the Services in the
+// pod's namespace between them. Each attempt must sign the exact default selector of its time.
+// TestSchedulePodClusterStateSigning covers the memo installed by the scheduling cycle.
 func TestDefaultSelectorSignatureFollowsServicesAcrossAttempts(t *testing.T) {
 	barService := &v1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "ns-b"},
