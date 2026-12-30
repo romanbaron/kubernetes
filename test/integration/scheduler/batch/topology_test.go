@@ -17,15 +17,16 @@ limitations under the License.
 package batch
 
 import (
+	"context"
 	"fmt"
 	"maps"
-	"slices"
 	"testing"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/features"
@@ -42,6 +43,7 @@ const (
 
 // topologyRun is the outcome of scheduling the pods of one run.
 type topologyRun struct {
+	// perZone counts the new pods per zone.
 	perZone map[string]int
 	// batched is the number of pods that were placed on a batch hint.
 	batched int64
@@ -53,56 +55,72 @@ type topologyRun struct {
 // whose nodes fit one pod each, with the default scheduler configuration and a Service that
 // selects the pods. A placement fills its node and changes the spreading scores of every node in
 // its zone, so a batch that kept ranking the other cached nodes by the first pod's scores would
-// pile pods into a zone. The pods must spread over the zones the same way with and without
-// Opportunistic Batching.
+// pile pods into one zone. The pods must spread over the zones exactly as without Opportunistic
+// Batching.
 //
-// Pods with inter-pod affinity are not signed, so they must schedule without batch hints and
-// spread the same way as without batching.
+// Pods with inter-pod affinity are not signed, so they must schedule without batch hints.
 func TestBatchingTopologyOnePodPerNode(t *testing.T) {
 	tests := []struct {
 		name string
+		// existingPerZone is the number of matching pods bound to distinct nodes of each zone
+		// before the new pods are created.
+		existingPerZone []int
 		// zoneAntiAffinity gives the pods a preferred pod anti-affinity term on the zone key.
 		zoneAntiAffinity bool
 		wantSigned       bool
+		wantPerZone      map[string]int
+		wantBatched      int64
 	}{
-		{name: "default topology spreading", wantSigned: true},
-		{name: "preferred pod anti-affinity on zones", zoneAntiAffinity: true},
+		{
+			name:        "default topology spreading, empty zones",
+			wantSigned:  true,
+			wantPerZone: map[string]int{"zone-0": 2, "zone-1": 2, "zone-2": 2},
+			wantBatched: topologyPods - 1,
+		},
+		{
+			// The first pod's scores prefer every free node of zone-0, so without rescoring the
+			// batch would hint zone-0 until its nodes are full.
+			name:            "default topology spreading, uneven zones",
+			existingPerZone: []int{0, 1, 2},
+			wantSigned:      true,
+			wantPerZone:     map[string]int{"zone-0": 3, "zone-1": 2, "zone-2": 1},
+			wantBatched:     topologyPods - 1,
+		},
+		{
+			name:             "preferred pod anti-affinity on zones",
+			zoneAntiAffinity: true,
+			wantPerZone:      map[string]int{"zone-0": 2, "zone-1": 2, "zone-2": 2},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var unbatched, batched topologyRun
-			t.Run("batching disabled", func(t *testing.T) {
-				unbatched = runTopologyPods(t, false, tt.zoneAntiAffinity)
-			})
-			t.Run("batching enabled", func(t *testing.T) {
-				batched = runTopologyPods(t, true, tt.zoneAntiAffinity)
-			})
-			if t.Failed() {
-				return
-			}
-			t.Logf("per zone %v / %v (batching disabled / enabled), %d of %d pods batched",
-				unbatched.perZone, batched.perZone, batched.batched, topologyPods)
-
-			if batched.signed != tt.wantSigned {
-				t.Errorf("pods signed: got %v, want %v", batched.signed, tt.wantSigned)
-			}
-			if tt.wantSigned && batched.batched == 0 {
-				t.Error("no pod was placed on a batch hint; the comparison wouldn't exercise batching")
-			}
-			if !tt.wantSigned && batched.batched != 0 {
-				t.Errorf("%d unsigned pods were placed on a batch hint, want 0", batched.batched)
-			}
-			if got, limit := zoneSkew(batched.perZone), zoneSkew(unbatched.perZone); got > limit {
-				t.Errorf("zone skew with batching %d is worse than without it %d", got, limit)
-			}
-			if !maps.Equal(unbatched.perZone, batched.perZone) {
-				t.Errorf("pods per zone: batching disabled %v, batching enabled %v", unbatched.perZone, batched.perZone)
+			for _, batching := range []bool{false, true} {
+				name := "batching disabled"
+				if batching {
+					name = "batching enabled"
+				}
+				t.Run(name, func(t *testing.T) {
+					run := runTopologyPods(t, batching, tt.existingPerZone, tt.zoneAntiAffinity)
+					t.Logf("new pods per zone %v, %d of %d pods batched", run.perZone, run.batched, topologyPods)
+					if !maps.Equal(run.perZone, tt.wantPerZone) {
+						t.Errorf("new pods per zone: got %v, want %v", run.perZone, tt.wantPerZone)
+					}
+					if !batching {
+						return
+					}
+					if run.signed != tt.wantSigned {
+						t.Errorf("pods signed: got %v, want %v", run.signed, tt.wantSigned)
+					}
+					if run.batched != tt.wantBatched {
+						t.Errorf("pods placed on a batch hint: got %d, want %d", run.batched, tt.wantBatched)
+					}
+				})
 			}
 		})
 	}
 }
 
-func runTopologyPods(t *testing.T, batching, zoneAntiAffinity bool) topologyRun {
+func runTopologyPods(t *testing.T, batching bool, existingPerZone []int, zoneAntiAffinity bool) topologyRun {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.OpportunisticBatching, batching)
 	testCtx := schedulerutils.InitTestSchedulerWithNS(t, "batch-topology",
 		// The pods are created faster than this, so batches end only when the pods do.
@@ -138,15 +156,43 @@ func runTopologyPods(t *testing.T, batching, zoneAntiAffinity bool) topologyRun 
 	if _, err := cs.CoreV1().Services(ns).Create(testCtx, svc, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Creating the Service: %v", err)
 	}
+	// PodTopologySpread derives the default selector from the scheduler's Service lister, and
+	// signing doesn't notice a missing Service.
+	services := testCtx.InformerFactory.Core().V1().Services().Lister().Services(ns)
+	if err := wait.PollUntilContextTimeout(testCtx, 100*time.Millisecond, wait.ForeverTestTimeout, true, func(context.Context) (bool, error) {
+		_, err := services.Get(svc.Name)
+		return err == nil, nil
+	}); err != nil {
+		t.Fatalf("Waiting for the scheduler to see the Service: %v", err)
+	}
 
-	var pods []*v1.Pod
-	for i := range topologyPods {
-		p := st.MakePod().Namespace(ns).Name(fmt.Sprintf("p%d", i)).Label("app", "web").
+	newPod := func(name string) *st.PodWrapper {
+		p := st.MakePod().Namespace(ns).Name(name).Label("app", "web").
 			Container("image").Res(map[v1.ResourceName]string{v1.ResourceCPU: "600m", v1.ResourceMemory: "100Mi"})
 		if zoneAntiAffinity {
 			p = p.PodAntiAffinityExists("app", v1.LabelTopologyZone, st.PodAntiAffinityWithPreferredReq)
 		}
-		pods = append(pods, p.Obj())
+		return p
+	}
+
+	var existing []*v1.Pod
+	for z, count := range existingPerZone {
+		for n := range count {
+			p := newPod(fmt.Sprintf("existing-z%d-%d", z, n)).Node(fmt.Sprintf("node-z%d-%d", z, n)).Obj()
+			created, err := cs.CoreV1().Pods(ns).Create(testCtx, p, metav1.CreateOptions{})
+			if err != nil {
+				t.Fatalf("Creating pod %s: %v", p.Name, err)
+			}
+			existing = append(existing, created)
+		}
+	}
+	if err := schedulerutils.WaitCachedPodsStable(testCtx, cs, testCtx.Scheduler, existing); err != nil {
+		t.Fatalf("Waiting for the existing pods in the scheduler cache: %v", err)
+	}
+
+	var pods []*v1.Pod
+	for i := range topologyPods {
+		pods = append(pods, newPod(fmt.Sprintf("p%d", i)).Obj())
 	}
 
 	profile := testCtx.Scheduler.Profiles[v1.DefaultSchedulerName]
@@ -184,14 +230,4 @@ func runTopologyPods(t *testing.T, batching, zoneAntiAffinity bool) topologyRun 
 	}
 	run.batched = batchedPods() - before
 	return run
-}
-
-// zoneSkew is the difference between the most and the fewest pods in a zone, counting empty
-// zones.
-func zoneSkew(perZone map[string]int) int {
-	counts := make([]int, 0, topologyZones)
-	for z := range topologyZones {
-		counts = append(counts, perZone[fmt.Sprintf("zone-%d", z)])
-	}
-	return slices.Max(counts) - slices.Min(counts)
 }
